@@ -992,7 +992,18 @@ partial def runStep (t : Syntax) (isLast : Bool) : EngM Bool := do
       addFail (lineOf cfg a) (src.takeWhile (· != '\n')).toString "ibubble: no proof found within the search budget (it uses the hypotheses and the lemmas given by `with [..]`)" (← ppState)
       return false
   else
-    match ← timed "step" (tryTac t) with
+    let kw0 := firstWord (sub cfg.script a b)
+    let tn0 ← IO.monoNanosNow
+    let r0 ← timed "step" (tryTac t)
+    let tn1 ← IO.monoNanosNow
+    profRef.modify fun arr => Id.run do
+      let mut arr := arr
+      for (k, v) in [("us:" ++ kw0, (tn1 - tn0) / 1000), ("n:" ++ kw0, 1)] do
+        arr := match arr.findIdx? (·.1 == k) with
+          | some i => arr.modify i fun (k, w) => (k, w + v)
+          | none => arr.push (k, v)
+      return arr
+    match r0 with
     | none => return true
     | some err =>
       -- locate the failure inside a multi-line step now: the repair attempts overwrite the info trees

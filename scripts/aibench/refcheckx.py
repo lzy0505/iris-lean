@@ -26,7 +26,7 @@ def one(t):
     if x.get("fails"): err = f'L{x["fails"][0]["line"]} {x["fails"][0]["src"][:60]}: {x["fails"][0]["msg"][:200]}'
     elif x.get("open"): err = "OPEN " + x["open"][0][-200:]
     elif x.get("checkMsgs"): err = "CHECK " + json.dumps(x["checkMsgs"], ensure_ascii=False)[:300]
-    return dict(id=t["id"], eng=x.get("engineOk"), ok=x.get("ok"), ms=x.get("ms"), ems=x.get("engineMs"), err=err, notes=x.get("notes"), allow=t.get("allow_sorry_warn"))
+    return dict(id=t["id"], eng=x.get("engineOk"), ok=x.get("ok"), ms=x.get("ms"), ems=x.get("engineMs"), err=err, notes=x.get("notes"), allow=t.get("allow_sorry_warn"), prof=x.get("prof"))
 with ThreadPoolExecutor(jobs) as ex: res = list(ex.map(one, tasks))
 print("engineOk", sum(bool(r["eng"]) for r in res), "ok", sum(bool(r["ok"]) for r in res), "of", len(res))
 for r in res:

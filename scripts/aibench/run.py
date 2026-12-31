@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run codex on benchmark tasks and verify the results.
+"""Run a coding agent (agy or codex) on benchmark tasks and verify the results.
 
 usage: run.py --arm ARM --tree TREE --out OUTDIR [--ids FILE | --all] [--jobs N] [--timeout S]
 
@@ -14,6 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+import agents
 LEAN = os.path.expanduser("~/.elan/toolchains/leanprover--lean4---v4.37.1/bin/lean")
 BANNED = re.compile(r"\b(sorry|admit|axiom|native_decide|unsafe|implemented_by)\b")
 
@@ -134,46 +135,6 @@ def decl_text(task, tree):
     return src[task["decl_start"]:end].decode()
 
 
-def rollout_usage(events_file, outdir):
-    """Sum per-call token usage records of the codex session; returns (usage, ncalls) or None."""
-    import glob
-    tid = None
-    for line in open(events_file):
-        if '"thread.started"' in line:
-            try:
-                tid = json.loads(line)["thread_id"]
-            except Exception:
-                pass
-            break
-    if not tid:
-        return None
-    fs = glob.glob(os.path.expanduser(f"~/.codex/sessions/*/*/*/rollout-*{tid}.jsonl"))
-    if not fs:
-        return None
-    usage = dict(input_tokens=0, cached_input_tokens=0, output_tokens=0, reasoning_output_tokens=0)
-    n = 0
-    with open(f"{outdir}/usage.jsonl", "w") as out:
-        for line in open(fs[0]):
-            if '"token_usage_record"' not in line:
-                continue
-            try:
-                e = json.loads(line)
-            except Exception:
-                continue
-            if e.get("type") != "token_usage_record":
-                continue
-            u = e["payload"].get("usage", {})
-            for k in usage:
-                usage[k] += u.get(k, 0)
-            n += 1
-            out.write(json.dumps(dict(ts=e.get("timestamp"), **u)) + "\n")
-    try:
-        os.unlink(fs[0])
-    except Exception:
-        pass
-    return usage, n
-
-
 def run_task(task, args, arm, armdir, hook):
     tid = task["id"]
     safe = re.sub(r"[^A-Za-z0-9_.-]", "_", tid)
@@ -196,24 +157,17 @@ def run_task(task, args, arm, armdir, hook):
     open(f"{outdir}/prompt.txt", "w").write(prompt)
     prep = time.time() - tprep
     kod = bool(arm.get("kill_on_done"))
-    cmd = ["codex", "exec", "--json"] + ([] if kod else ["--ephemeral"]) + [
-           "--skip-git-repo-check", "--no-read-memories",
-           "--web-search", "disabled", "-s", "workspace-write", "-c", 'approval_policy="never"',
-           "-C", ws]
-    if arm.get("model"):
-        cmd += ["-m", arm["model"]]
-    if arm.get("effort"):
-        cmd += ["--effort", arm["effort"]]
-    for c in arm.get("codex_args", []):
-        cmd.append(c.replace("{ws}", ws).replace("{tree}", args.tree))
-    cmd.append("-")
+    agent = agents.AGENTS[args.agent]
+    cmd, on_stdin = agent.command(ws, arm, args)
+    if not on_stdin:
+        cmd.append(prompt)
     env = dict(os.environ)
     env.update({k: v.replace("{ws}", ws).replace("{tree}", args.tree) for k, v in arm.get("env", {}).items()})
     t0 = time.time()
     timed_out = False
     with open(f"{outdir}/events.jsonl", "w") as ev, open(f"{outdir}/stderr.txt", "w") as er:
         p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=er, text=True, env=env,
-                             start_new_session=True)
+                             start_new_session=True, cwd=ws if getattr(agent, "cwd_is_ws", False) else None)
 
         def pump():
             for line in p.stdout:
@@ -225,7 +179,9 @@ def run_task(task, args, arm, armdir, hook):
         import signal
         killed = False
         try:
-            p.stdin.write(prompt); p.stdin.close()
+            if on_stdin:
+                p.stdin.write(prompt)
+            p.stdin.close()
             if kod:
                 # the proof tool writes .ip/done once a verified proof is in the file: end the session
                 while p.poll() is None:
@@ -253,34 +209,10 @@ def run_task(task, args, arm, armdir, hook):
     wall = time.time() - t0
     if hook and hasattr(hook, "cleanup"):
         hook.cleanup(ws)
-    usage = dict(input_tokens=0, cached_input_tokens=0, output_tokens=0, reasoning_output_tokens=0)
-    ncmd = 0; nmsg = 0; turns = 0
-    for line in open(f"{outdir}/events.jsonl"):
-        try:
-            e = json.loads(line)
-        except Exception:
-            continue
-        if e.get("type") == "turn.completed":
-            turns += 1
-            for k in usage:
-                usage[k] += e.get("usage", {}).get(k, 0)
-        if e.get("type") == "item.completed":
-            it = e.get("item", {})
-            if it.get("type") == "command_execution":
-                ncmd += 1
-            nmsg += 1
-    n429 = open(f"{outdir}/events.jsonl").read().count("429 Too Many")
-    ncalls = None
-    if kod:
-        # per-model-call usage from the session rollout (complete even when the session was ended early)
-        ru = rollout_usage(f"{outdir}/events.jsonl", outdir)
-        if ru is not None:
-            if turns and not killed and ru[0]["input_tokens"] != usage["input_tokens"]:
-                print(f"[{args.arm}] WARN usage mismatch {tid}: rollout {ru[0]} vs events {usage}", flush=True)
-            if killed or not turns:
-                usage = ru[0]
-            ncalls = ru[1]
-            turns = max(turns, 1 if ru[1] else 0)
+    pr = agent.parse(f"{outdir}/events.jsonl", outdir, killed, kod)
+    usage, turns, ncmd, nmsg, ncalls, n429 = pr["usage"], pr["turns"], pr["ncmd"], pr["nitems"], pr["ncalls"], pr["n429"]
+    if pr.get("warn"):
+        print(f"[{args.arm}] WARN {tid}: {pr['warn']}", flush=True)
     try:
         ok, why = verify(task, args.tree, ws)
     except Exception as ex:
@@ -294,7 +226,7 @@ def run_task(task, args, arm, armdir, hook):
             cms = check_ms(task, args.tree, open(f"{outdir}/final.lean", "rb").read())
     except Exception:
         pass
-    res = dict(id=tid, arm=args.arm, ok=ok, prep=prep, check_ms=cms, why=why if not ok else "", proof=why if ok else "",
+    res = dict(id=tid, arm=args.arm, agent=agent.name, ok=ok, prep=prep, check_ms=cms, why=why if not ok else "", proof=why if ok else "",
                wall=wall, n429=n429, ncalls=ncalls, killed=killed, timed_out=timed_out, infra=(turns == 0 and not timed_out), ncmd=ncmd, nitems=nmsg, ref_lines=task["ref_lines"], **usage)
     json.dump(res, open(resf, "w"), indent=1)
     if not args.keep_ws:
@@ -330,6 +262,8 @@ def snapshot(out):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--arm", required=True)
+    ap.add_argument("--agent", default=os.environ.get("AIBENCH_AGENT", "agy"), choices=sorted(agents.AGENTS),
+                    help="coding agent CLI that does the proofs (default: agy)")
     ap.add_argument("--tree", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--work", default=None, help="scratch directory for workspaces (default: <out>/../../work)")
