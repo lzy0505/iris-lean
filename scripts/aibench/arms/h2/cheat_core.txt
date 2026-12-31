@@ -1,0 +1,16 @@
+Iris proof mode tactics (Lean; hypothesis names are plain identifiers, the lemma separator is `$$`, never `with`/`$!`):
+  iintro p1 p2 ..            intro ∀ / → / -∗ (one pattern each)
+  icases H with p            destruct H                      ihave p := t $$ spec..   (like icases but keeps t)
+  ihave p : P $$ [H1 H2]     assert P; 1st subgoal proves P from H1 H2
+  imod t $$ spec.. with p    like icases, first stripping |==> / |={E}=> / ◇ / ▷(timeless) from t
+  iapply t $$ spec..         iexact H    iassumption    ispecialize H $$ spec..
+  iexists a, b    ileft    iright    isplit (∧)    isplitl [H1 H2] / isplitr [H1] (∗; listed hyps go left/right)
+  iframe / iframe H1 H2      imodintro (intro □ ▷ |==> |={E}=>)    inext    ipureintro    iexfalso    itrivial
+  icombine H1 H2 as H        icombine H1 H2 gives %Hv        iinv H with p Hclose        iloeb as IH
+  irewrite [t]    iunfold f    iunfold f at H    isimp    isimp at H    irevert H    iclear H    irename H => H'
+  patterns p:  H | _ | - (drop) | $ (frame) | %x (pure: ∃-witness, ∀, ⌜φ⌝) | #p (persistent) | >p (strip modality first)
+               ⟨p1, p2, ..⟩ (∗, ∧, ∃: ⟨%x, H⟩) | (p1 | p2) (∨);  in iintro also: !> (modintro)  // (itrivial)  * / ** (intro all)
+  spec (each premise of t, after `$$`):  H | %term (∀) | [H1 H2] (subgoal from these) | [-H1] (all but) | [$] (by framing)
+               | [//] (trivial) | [> H1] (premise under the goal's modality) | [# $H] (persistent premise); t = Lean lemma or hypothesis
+  Plain Lean tactics (simp, rw, cases, subst, omega, exact, refine, unfold, constructor, ...) work as usual; `P ⊢ Q` can
+  also be proved by a term such as `(lem1).trans lem2`.

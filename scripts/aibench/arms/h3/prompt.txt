@@ -1,0 +1,32 @@
+Prove `{name}` in `{file}` (Lean 4, iris-lean: Iris separation logic). Its proof is currently `by sorry`.
+
+```lean
+{decl}
+```
+
+Proof state at the sorry:
+```
+{state}
+```
+{multi}
+Do it with the `./ip` tool, which runs tactic scripts against exactly this goal (you never edit files):
+```
+./ip <<'EOF'
+iintro H
+iexact H
+---
+iintro H; iapply foo $$ H
+EOF
+```
+- stdin = one or more candidate scripts separated by a line `---`; a script is the body of the `by` block.
+- The first candidate that proves the theorem is written to the file and the session ends automatically. Nothing else is needed from you.
+- The tool is forgiving and repairs scripts by itself: a lemma name that does not exist is replaced by the closest existing one (Rocq Iris names such as `own_alloc`, `fupd_mask_intro`, `big_sepM_insert` are mapped to their Lean counterparts, so use the Rocq name when unsure of the Lean one); definitions of the current file are unfolded when a tactic needs it; `iintro x` works for ∀; tactics after the proof is finished are dropped; goals left at the end of a script or `·` block are closed when `iassumption`/`itrivial`/`iframe`/`simp`/`omega`… suffice. So do not polish and do not spend effort on trivial side goals.
+- For a failing candidate it prints the error and the proof state before the failing tactic; if goals remain at the end it prints them. So a deliberately partial script shows you an intermediate state.
+- `./ip -s 'inv alloc' 'wp fupd'` searches declarations (each quoted argument is one query; all its space-separated terms must occur in the name or signature; case/underscore-insensitive; `a|b` = either). Use it instead of grep/cat, and only if the context below is not enough. You may run a search and a candidate check in parallel.
+
+Work fast: your very first action should be one `./ip` call with 3–4 different candidate scripts (best guess + variants; if unsure how it ends, also one partial script); think only briefly beforehand. No `sorry`/`admit`/axioms. Other lemmas of the project may be used even if their own proofs are `sorry`.
+
+{cheatsheet}
+
+Project context likely relevant for this proof (definitions, then lemma signatures; names are as usable here):
+{pack}

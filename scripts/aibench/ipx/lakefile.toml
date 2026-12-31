@@ -1,0 +1,7 @@
+name = "ipx"
+defaultTargets = ["ipx"]
+
+[[lean_exe]]
+name = "ipx"
+root = "IpX"
+supportInterpreter = true

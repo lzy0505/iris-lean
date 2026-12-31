@@ -1,0 +1,12 @@
+name = "iptool"
+defaultTargets = ["ipcheck"]
+
+[[lean_exe]]
+name = "ipcheck"
+root = "IpCheck"
+supportInterpreter = true
+
+[[lean_exe]]
+name = "ipctx"
+root = "IpCtx"
+supportInterpreter = true

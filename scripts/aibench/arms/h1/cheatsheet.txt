@@ -1,0 +1,15 @@
+Iris proof mode (Lean syntax; hypothesis names are plain identifiers):
+  iintro p1 p2 ..          intro ∀ / → / -∗ with patterns
+  icases H with p          destruct hypothesis            ihave p := t $$ spec     (keep t)
+  ihave p : P $$ [H1 H2]   assert P (subgoal owns H1 H2)  imod t $$ spec with p    (strip |==> / |={E}=> / ▷-timeless / ◇)
+  iapply t $$ spec..       iexact H    iassumption    ispecialize H $$ spec..
+  iexists a, b    ileft / iright    isplit (for ∧)    isplitl [H1 H2] / isplitr [H1] (for ∗)
+  iframe / iframe H1 H2    imodintro (any modality: □ ▷ |==> |={E}=>)   inext   ipureintro   iexfalso   itrivial
+  icombine H1 H2 as H / gives %Hv     iinv H with p [pclose]     iloeb as IH     irewrite [t]     iunfold f (at H)   isimp (at H)
+  patterns p:  H | _ | - (drop) | $ (frame) | %x (to Lean ctx; ∃/∀/⌜φ⌝) | #p (to □ ctx) | >p (strip modality first)
+               ⟨p1, p2, ..⟩ (∗, ∧, ∃ as ⟨%x, H⟩) | (p1 | p2) (∨) | in iintro also: !> (modintro)  // (itrivial)  * / ** (intro all)
+  spec (after $$):  H | %term (for ∀) | [H1 H2] (subgoal with these) | [-H1] (all but) | [$] (auto-frame) | [//] (trivial)
+               | [> H1] (premise under the goal's modality) | [# $H] (persistent premise) ; a t can be a Lean lemma or hypothesis
+  HeapLang WP: wp_pures  wp_rec  wp_lam  wp_let  wp_seq  wp_if  wp_pure e  wp_bind e  wp_alloc l with Hl  wp_load  wp_store
+               wp_xchg  wp_faa  wp_cmpxchg_suc  wp_cmpxchg_fail  wp_cmpxchg with H1 H2  wp_free  wp_apply t $$ spec  awp_apply t
+  Plain Lean tactics (simp, rw, cases, subst, omega, exact, refine, unfold, ...) work too; entailments `P ⊢ Q` can also be proved by term lemmas.

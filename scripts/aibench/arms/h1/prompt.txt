@@ -1,0 +1,28 @@
+Prove `{name}` in `{file}` (Lean 4, iris-lean: Iris separation logic). Its proof is currently `by sorry`.
+
+```lean
+{decl}
+```
+
+Proof state at the sorry:
+```
+{state}
+```
+
+Use the `./ip` tool; it checks tactic scripts for exactly this proof without you editing anything:
+```
+./ip <<'EOF'
+iintro H
+iexact H
+---
+iintro H; iapply foo $$ H
+EOF
+```
+- stdin holds one or more candidate scripts separated by a line `---`; each script is the body of the `by` block. Send several plausible variants at once when unsure.
+- The first candidate that proves the theorem is written into the file automatically and the tool prints DONE; then stop immediately (one-line final answer).
+- For a failing candidate it prints the error plus the proof state before the failing tactic; a script that ends with goals still open prints those goals, so a partial script is how you inspect a state.
+- `./ip -s 'inv alloc' 'wp fupd'` searches declarations: each quoted argument is one query whose space-separated terms must all occur in the name or signature (case- and underscore-insensitive, `a|b` = either). Batch several queries in one call; use it instead of grep/sed.
+
+Rules: never edit files yourself; no `sorry`/`admit`/axioms; other lemmas in the project (even if their proofs are `sorry`) may be used. Stay inside the current directory. Prefer acting over exploring: the fastest path is usually to send candidates right away.
+
+{cheatsheet}

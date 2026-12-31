@@ -1,0 +1,31 @@
+Prove `{name}` in `{file}` (Lean 4, iris-lean: Iris separation logic). Its proof is currently `by sorry`.
+
+```lean
+{decl}
+```
+
+Proof state at the sorry:
+```
+{state}
+```
+{multi}
+Use the `./ip` tool: it runs a tactic script (the body of the `by` block) against exactly this goal. You never edit files. As soon as a script proves the theorem the tool writes it to the file and the session ends by itself.
+```
+./ip <<'EOF'
+iintro H
+first | iapply foo $$ H | iapply bar $$ H
+iframe
+EOF
+```
+Be brief; output length is what costs time. Write no commentary, and send ONE script per call (not several full variants):
+- Where you are unsure about a step, hedge locally with `first | tacA | tacB` (an alternative may span several lines when indented under its `|`). The tool backtracks: an alternative is kept only if the rest of the script works with it.
+- The tool repairs scripts by itself, so do not polish: a lemma name that does not exist is replaced by the closest existing one (Rocq Iris names such as `own_alloc`, `fupd_mask_intro`, `big_sepM_insert` are mapped to their Lean counterparts — use the Rocq name when unsure of the Lean one); definitions of the current file are unfolded when a tactic needs it; `iintro x` works for ∀; surplus tactics are dropped; goals left at the end of the script or of a `·` block are closed automatically when `iassumption`/`itrivial`/`iframe`/`simp`/`omega`… suffice, so leave such obvious endings out.
+- On failure it prints the error with the proof state before the failing line; if goals remain at the end it prints them (so a partial script shows you an intermediate state). To go on, do not resend the script: start the next one with a line `@17` to keep lines 1–16 of the previous script and replace everything from line 17 (indent the new lines as in the full script), or `@+` to append to it.
+- `./ip -s 'inv alloc' 'wp fupd'` searches declarations (one query per quoted argument; all its space-separated terms must occur in the name or signature; case/underscore-insensitive; `a|b` = either). Rarely needed: the context below usually has what you need. It can run in parallel with a script.
+
+Your very first action should be an `./ip` script; think only briefly beforehand. No `sorry`/`admit`/axioms. Other lemmas of the project may be used even if their own proofs are `sorry`.
+
+{cheatsheet}
+
+Project context likely relevant for this proof (definitions, then lemma signatures; names are as usable here):
+{pack}

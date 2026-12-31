@@ -1,0 +1,29 @@
+Prove `{name}` in `{file}` (Lean 4, iris-lean: Iris separation logic). Its proof is currently `by sorry`.
+
+```lean
+{decl}
+```
+
+Proof state at the sorry:
+```
+{state}
+```
+{multi}
+Do it with the `./ip` tool, which runs tactic scripts against exactly this goal (you never edit files):
+```
+./ip <<'EOF'
+iintro H
+iexact H
+---
+iintro H; iapply foo $$ H
+EOF
+```
+- stdin = one or more candidate scripts separated by a line `---`; a script is the body of the `by` block.
+- The first candidate that proves the theorem is written to the file and the session ends automatically. Nothing else is needed from you.
+- The tool repairs small mistakes by itself: a wrong lemma name is replaced by the closest existing one, tactics after the proof is finished are dropped, and goals left over at the end of a script or `·` block are closed if `iassumption`/`itrivial`/`iframe`/`simp`/`omega`… can do it. So do not polish, and do not spend effort on trivial side goals.
+- For a failing candidate it prints the error and the proof state before the failing tactic; if goals remain at the end it prints them. So a deliberately partial script is the way to look at an intermediate state.
+- `./ip -s 'inv alloc' 'wp fupd'` searches declarations (each quoted argument is one query; all its space-separated terms must occur in the name or signature; case/underscore-insensitive; `a|b` = either). Use it instead of grep/cat.
+
+Work fast: your very first action should be one `./ip` call with 2–4 different candidate scripts (your best guess plus variants or a partial script); think only briefly beforehand. No `sorry`/`admit`/axioms. Other lemmas of the project may be used even if their own proofs are `sorry`.
+
+{cheatsheet}

@@ -1,0 +1,2 @@
+  HeapLang WP:  wp_pures  wp_rec  wp_lam  wp_let  wp_seq  wp_if  wp_pure e  wp_bind e  wp_alloc l with Hl  wp_load  wp_store
+               wp_xchg  wp_faa  wp_cmpxchg_suc  wp_cmpxchg_fail  wp_cmpxchg with H1 H2  wp_free  wp_apply t $$ spec  awp_apply t
