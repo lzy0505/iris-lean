@@ -1,0 +1,41 @@
+Prove `{name}` in `{file}` (Lean 4, iris-lean: Iris separation logic). Its proof is currently `by sorry`.
+
+```lean
+{decl}
+```
+
+Proof state your script starts in — the tool has already introduced the goal and destructed the hypotheses (`H1`, `H2`… are the hypotheses, `h1`… pure facts, variables keep their binder names):
+```
+{state}
+```
+{multi}
+Use the `./ip` tool: it runs a tactic script (the body of the `by` block) against exactly this goal. You never edit files. As soon as a script proves the theorem the tool writes it to the file and the session ends by itself.
+```
+./ip <<'EOF'
+get foo : H1 as x Hx
+first | use bar : Hx H2 | use baz : Hx H2
+iframe
+EOF
+```
+The tool does the context bookkeeping; you do not write intro or destructuring patterns. Three steps name resources and leave the rest to the tool:
+    `use T : R… as N…`   apply the lemma or hypothesis `T` to the goal (`iapply`, or `wp_apply` when that is what fits), spending the hypotheses `R…` on its premises — in any order, the tool matches them (`%t` instantiates a ∀; groups `[H1 H2]`, `[$]`, `[//]` as after `$$`). With `as N…` the goal that remains is then introduced, `N…` naming what that adds.
+    `get T : R… as N…`   the same, but adds the conclusion of `T` to the context instead of applying it to the goal (a `|==>`, `|={{E}}=>` or `▷` in front of it is eliminated when the goal allows it). `get H as a b` destructs the hypothesis `H`.
+    `flat N…`            introduce the current goal (∀, →, -∗), `N…` naming what that adds.
+  Names are plain identifiers in order of appearance, for variables, pure facts and hypotheses alike (`_` for a piece you do not need) — no `%`, `#` or `⟨⟩`. Their number tells the tool how far to destruct: one name for a hypothesis keeps it whole, one name per component destructs it (∗, ∃, ⌜⌝, also through definitions). Persistent pieces go to the persistent context and pure ones to the Lean context by themselves. If the names fit no reading, the tool lists the pieces. `: R…` and `as N…` are optional (`get` without `as` destructs completely, with fresh names `H<k>`/`h<k>`). All ordinary tactics below remain available (`iapply … $$`, `icases … with`, `iintro`, …); a script whose first step is `iintro`/`intro`/`induction`/`revert` starts from the goal as stated instead.
+Be brief; output length is what costs time. Write no commentary, and send ONE script per call (not several full variants):
+- Where you are unsure about a step, hedge locally with `first | tacA | tacB` (an alternative may span several lines when indented under its `|`). The tool backtracks: an alternative is kept only if the rest of the script works with it.
+- The tool repairs scripts by itself, so do not polish: a lemma name that does not exist is replaced by the closest existing one (Rocq Iris names such as `own_alloc`, `fupd_mask_intro`, `big_sepM_insert` are mapped to their Lean counterparts — use the Rocq name when unsure of the Lean one); definitions are unfolded when a tactic needs it; `iintro x` works for ∀; an explicit side-condition argument that does not typecheck is replaced by a `(by rfl/simp/omega/grind)` proof (so `(by simp)` is a fine guess for such arguments); surplus tactics are dropped.
+- Leave obvious endings out: goals left at the end of the script or of a `·` block are closed automatically when `iassumption`/`itrivial`/`iframe`/`simp`/`omega` or the proof search `ibubble` suffice (`ibubble` introduces, destructs, instantiates, applies hypotheses, frames, and closes pure side conditions by assumption/simp/omega). You may also call it yourself to finish a goal with library lemmas: `ibubble with [lem1, lem2]`.
+- On failure the tool prints the error with the proof state before the failing line (the innermost failing line, also inside `have … := by`/`cases … with` blocks; for independent `·` blocks up to three errors at once; after a failing `have h : T := …` the check goes on with `h` assumed, so later errors are reported too — fix all reported errors in one edit; for a failed `first`, why each alternative failed; when a line names a hypothesis that an earlier line used up, which line that was) and the exact statements of the lemmas named in that line, so never search for a lemma you just used; if goals remain it prints them. NEVER resend the script: send an edit of it, made of one or more sections, each headed by a line
+    `@17!`  replace only the step that starts on line 17 (with its indented sub-block); all other lines are kept
+    `@17`   replace everything from line 17 to the end
+    `@17+`  insert after the step of line 17 (same indentation);  `@+`  append at the end
+  e.g. `./ip` with stdin `@5!⏎use foo : H2⏎@12!⏎first | iexact H1 | iframe`. Line numbers refer to the script as it was last run (your previous edits applied); the report quotes the failing line, so use its number. New lines are re-indented to the place they go.
+- `./ip -s 'inv alloc' 'wp fupd'` searches declarations (one query per quoted argument; all its space-separated terms must occur in the name or signature; case/underscore-insensitive; `a|b` = either). The context below usually has what you need; when it does not, search before you write the next script (several queries in one call) rather than guessing lemma names repeatedly. Do not read files.
+
+Your very first action should be an `./ip` script; think only briefly beforehand. No `sorry`/`admit`/axioms. Other lemmas of the project may be used even if their own proofs are `sorry`.
+
+{cheatsheet}
+
+Project context likely relevant for this proof (definitions, then lemma signatures; names are as usable here):
+{pack}

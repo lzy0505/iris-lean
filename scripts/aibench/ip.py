@@ -295,7 +295,7 @@ def main():
     if r is None:
         r = iplib.run_ipx(T["tree"], T, prefix, decl, holes, scripts, repair=T.get("repair", True),
                           closers=T.get("closers"), preps=T.get("preps"), alts=T.get("alts"),
-                          timeout=T.get("timeout", 240))
+                          timeout=T.get("timeout", 240), flow=bool(T.get("flow")))
     if "error" in r:
         print("tool error:", r["error"])
         log(kind="check", n=len(cands), dt=time.time() - t0, error=r["error"])

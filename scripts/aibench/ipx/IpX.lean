@@ -50,6 +50,11 @@ structure Cfg where
   assumeHave : Bool := true
   /-- (set while a speculative continuation runs: no nested speculation) -/
   speculating : Bool := false
+  /-- flow notation: goals are introduced and destructed by the tool (at the start of the script and of
+  every `·` block), `use`/`get` steps are available -/
+  flow : Bool := false
+  /-- (validation) flow steps without the automatic introduction at the start of scripts and blocks -/
+  noEnter : Bool := false
 
 structure RunState where
   edits : Array Edit := #[]
@@ -59,6 +64,14 @@ structure RunState where
   failed : Bool := false
   /-- a partially repaired step: (new source, its error) -/
   partial? : Option (String × String) := none
+  /-- counter for temporary hypothesis names -/
+  fresh : Nat := 0
+  /-- flow mode: hypothesis types that `#` was tried on without success -/
+  notPers : Std.HashSet String := {}
+  /-- resource tracking (flow mode): the hypothesis names of a goal -/
+  hypsOf : Std.HashMap MVarId (Array String) := {}
+  /-- … and the hypotheses its ancestors had that it no longer has: (name, line, source of the step) -/
+  gone : Std.HashMap MVarId (Array (String × Nat × String)) := {}
 
 abbrev EngM := ReaderT Cfg <| StateRefT RunState Tactic.TacticM
 
@@ -455,6 +468,10 @@ def addEdit (a b : Nat) (text : String) (note : String) : EngM Unit :=
   modify fun s => { s with edits := s.edits.push ⟨a, b, text⟩, notes := s.notes.push note,
                            nrepair := s.nrepair + 1 }
 
+/-- an edit that is part of running the script as written (not a repair) -/
+def addEditQ (a b : Nat) (text : String) : EngM Unit :=
+  modify fun s => { s with edits := s.edits.push ⟨a, b, text⟩ }
+
 def addFail (line : Nat) (src msg state : String) (lemmas : String := "") : EngM Unit :=
   modify fun s => { s with fails := s.fails.push ⟨line, src, msg, state, lemmas⟩, failed := true }
 
@@ -665,7 +682,7 @@ partial def fixArgs (kwLen : Nat) (cur : String) (e : StepErr) (depth : Nat) : E
                 return some (fin, s!"`{x}` → `{rep}`" :: ns)
     return none
 
-def tryRepairs (t : Syntax) (err : StepErr) (isLast : Bool) : EngM Bool := do
+def tryRepairs (t : Syntax) (err : StepErr) (isLast : Bool) (src? : Option String := none) : EngM Bool := do
   let cfg ← read
   unless cfg.repair do return false
   -- a speculative continuation only asks whether the rest works as written (cheap)
@@ -674,9 +691,23 @@ def tryRepairs (t : Syntax) (err : StepErr) (isLast : Bool) : EngM Bool := do
   if cfg.repairDeadline != 0 && (← IO.monoMsNow) > cfg.repairDeadline then return false
   let (a, b) := stxRange t
   let col := colOf cfg a
-  let src := dedent (sub cfg.script a b) col
+  let src := src?.getD (dedent (sub cfg.script a b) col)
   let line := lineOf cfg a
   let mut tph ← IO.monoMsNow
+  -- 0. flow mode: pure facts live in the Lean context; a line that names one as a hypothesis means `%h`
+  if cfg.flow then
+    for key in ["unknown hypothesis ", "invalid hypothesis "] do
+      let parts := err.msg.splitOn key
+      if parts.length > 1 then
+        let n := ((parts[1]!).takeWhile fun c => c.isAlphanum || c == '_' || c == '\'' || c.toNat > 127).toString
+        let inCtx ← (do
+          let some g := (← Tactic.getUnsolvedGoals).head? | pure false
+          g.withContext do return (← getLCtx).any fun d => d.userName.toString == n)
+        if !n.isEmpty && inCtx then
+          let src' := (replaceWord src n ("%" ++ n)).replace "%%" "%"
+          if src' != src && (← tryText src') then
+            addEdit a b (reindent src' col) s!"`{n}` is a pure fact (in the Lean context): `%{n}`"
+            return true
   -- 1. unknown names (iterated: a fix may uncover the next unknown name)
   let src0 := src
   let mut src := src
@@ -762,7 +793,8 @@ def tryRepairs (t : Syntax) (err : StepErr) (isLast : Bool) : EngM Bool := do
        "failed to synthesize", "omega could not", "simp made no progress", "Unknown identifier"].any
         (fun k => (err.msg.splitOn k).length > 1) then
     -- error positions relative to the text of the step
-    let e? ← if src == src0 then
+    let e? ← if src?.isSome && src == src0 then pure (some err)
+      else if src == src0 then
         pure (some { err with pos? := err.pos?.map (fun p => ⟨p.byteIdx - a⟩), endPos? := none })
       else tryTextErr src 3000
     if let some e := e? then
@@ -882,9 +914,782 @@ def typedHaveHead (src : String) : Option String := Id.run do
     i := i + 1
   return none
 
+
+/-! ### Flow notation
+
+The context is kept flat by the tool: goals are introduced and every `∗`, `∃`, pure and persistent
+hypothesis is destructed, the pieces being named in order of appearance. `use`/`get` name resources as a
+set; the tool finds the assignment to premises. Everything is expanded to plain IPM tactics. -/
+
+def collapseWs (s : String) : String :=
+  " ".intercalate (((s.split fun c => c == ' ' || c == '\n' || c == '\t').toList.map (·.toString)).filter (· != ""))
+
+/-- Proof-mode view of the main goal of a printed state: hypotheses (intuitionistic?, name, type) and the
+conclusion. For a goal that is not in proof mode: no hypotheses and the Lean goal as conclusion. -/
+def pmView (st : String) : Array (Bool × String × String) × String := Id.run do
+  let g := (st.splitOn "\n\n").headD ""
+  let ls := (g.splitOn "\n").toArray
+  let some ti := ls.findIdx? (·.startsWith "⊢") | return (#[], "")
+  let head := ((ls[ti]!).drop 1).toString.trimAscii.toString
+  let rest := (ls.extract (ti + 1) ls.size)
+  if !head.isEmpty then
+    return (#[], collapseWs (" ".intercalate (head :: rest.toList)))
+  let mut hyps : Array (Bool × String × String) := #[]
+  let mut cur : Option (Bool × String) := none
+  let mut buf := ""
+  let mut concl := ""
+  let mut inConcl := false
+  for l in rest do
+    if inConcl then concl := concl ++ " " ++ l
+    else if l.startsWith "  ⊢" then
+      if let some (p, n) := cur then hyps := hyps.push (p, n, collapseWs buf)
+      cur := none; inConcl := true; concl := (l.drop 3).toString
+    else if l.startsWith "  ∗" || l.startsWith "  □" then
+      if let some (p, n) := cur then hyps := hyps.push (p, n, collapseWs buf)
+      let parts := (l.drop 3).toString.splitOn " :"
+      cur := some (l.startsWith "  □", (parts.headD "").trimAscii.toString)
+      buf := " :".intercalate parts.tail!
+    else buf := buf ++ " " ++ l
+  return (hyps, collapseWs concl)
+
+inductive Shape where
+  | ex (binder : String) | all (binder : String) | sep | conj | pure | wand | other
+  deriving Inhabited
+
+def isOpenB (c : Char) : Bool := c == '(' || c == '[' || c == '{' || c == '⟨' || c == '⌜' || c == '⟦'
+def isCloseB (c : Char) : Bool := c == ')' || c == ']' || c == '}' || c == '⟩' || c == '⌝' || c == '⟧'
+
+/-- `iprop(P)` ↦ `P` -/
+def stripIprop (s0 : String) : String := Id.run do
+  let s := s0.trimAscii.toString
+  unless s.startsWith "iprop(" && s.endsWith ")" do return s
+  let cs := s.toList.toArray
+  let mut depth : Nat := 0
+  for i in [5:cs.size] do
+    let c := cs[i]!
+    if isOpenB c then depth := depth + 1
+    else if isCloseB c then
+      depth := depth - 1
+      if depth == 0 && i + 1 < cs.size then return s
+  return ((s.drop 6).toString.dropEnd 1).toString.trimAscii.toString
+
+/-- the part of `s` in front of the first binder outside brackets (a binder scopes over the rest) -/
+def topCut (s : String) : String := Id.run do
+  let cs := s.toList.toArray
+  let mut depth : Nat := 0
+  for i in [0:cs.size] do
+    let c := cs[i]!
+    if isOpenB c then depth := depth + 1
+    else if isCloseB c then depth := depth - 1
+    else if depth == 0 && i > 0 && (c == '∃' || c == '∀' || c == 'λ') then
+      return String.ofList (cs.extract 0 i).toList
+  return s
+
+/-- does `op` occur in `s` outside all brackets? -/
+def hasTop (s op : String) : Bool := Id.run do
+  let cs := s.toList.toArray
+  let os := op.toList.toArray
+  let mut depth : Nat := 0
+  for i in [0:cs.size] do
+    let c := cs[i]!
+    if depth == 0 && i + os.size ≤ cs.size && (List.range os.size).all (fun k => cs[i + k]! == os[k]!) then
+      return true
+    if isOpenB c then depth := depth + 1
+    else if isCloseB c then depth := depth - 1
+  return false
+
+def binderOf (s : String) : String :=
+  let t := ((s.drop 1).toString.dropWhile (· == '.')).toString.trimAsciiStart.toString
+  let t := if t.startsWith "(" then (t.drop 1).toString else t
+  (t.takeWhile fun c => c != ' ' && c != ',' && c != ':' && c != ')').toString
+
+partial def shapeOf (ty : String) : Shape := Id.run do
+  let s := stripIprop ty
+  if s.startsWith "▷ (" && s.endsWith ")" && (stripIprop ("iprop" ++ (s.drop 2).toString)) != ("iprop" ++ (s.drop 2).toString) then
+    return shapeOf (stripIprop ("iprop" ++ (s.drop 2).toString))
+  if s.startsWith "∃ " || s.startsWith "∃.. " then return .ex (binderOf s)
+  if s.startsWith "∀ " || s.startsWith "∀.. " then return .all (binderOf s)
+  let t := topCut s
+  if [" ∗-∗ ", " ⊣⊢ ", " ↔ ", " ∨ "].any (hasTop t) then return .other
+  if [" -∗ ", " → ", "=∗ ", " ⊢ "].any (hasTop t) then return .wand
+  if hasTop t " ∗ " then return .sep
+  if hasTop t " ∧ " then return .conj
+  if (s.startsWith "⌜" || s.startsWith "<affine> ⌜") && s.endsWith "⌝" then return .pure
+  return .other
+
+def nameUsed (st n : String) : Bool :=
+  (st.splitOn s!"∗{n} :").length > 1 || (st.splitOn s!"□{n} :").length > 1 ||
+  (("\n" ++ st).splitOn s!"\n{n} ").length > 1 || (st.splitOn s!" {n} :").length > 1
+
+structure FlatSt where
+  /-- names given by the author that are not assigned yet -/
+  names : List String
+  used : Array String := #[]
+  /-- the pieces: (name, pure?) -/
+  leaves : Array (String × Bool) := #[]
+  /-- tactics run so far -/
+  lines : Array String := #[]
+  /-- how many definitions may still be looked through (what is not syntactically a `∗`/`∃`/∀/wand) -/
+  deep : Nat := 0
+  /-- the author gave names: introduce only as long as there are names left -/
+  named : Bool := false
+  /-- how many layers of a hypothesis are destructed -/
+  maxDepth : Nat := 99
+  /-- pieces that got no name from the author -/
+  unnamed : Nat := 0
+  /-- a destructible hypothesis was left whole because of `maxDepth` -/
+  cut : Bool := false
+  /-- go under a `▷` in front of the goal when names are left -/
+  later : Bool := false
+  /-- a `▷` was in front of the goal while names were left -/
+  sawLater : Bool := false
+
+abbrev FlatM := StateT FlatSt EngM
+
+def FlatSt.good (fs : FlatSt) : Bool := fs.names.isEmpty && fs.unnamed == 0
+
+def freshTmp : EngM String := do
+  let n := (← get).fresh
+  modify fun s => { s with fresh := n + 1 }
+  return s!"_f{n}"
+
+def flog (msg : String) : IO Unit := do
+  if let some f ← IO.getEnv "IPX_FLOWLOG" then
+    let h ← IO.FS.Handle.mk f .append
+    h.putStrLn msg
+
+def flatRun (text : String) (maxHb : Nat := 400) : FlatM Bool := do
+  let t0 ← IO.monoMsNow
+  let ok ← (tryText text maxHb : EngM Bool)
+  if let some f ← IO.getEnv "IPX_FLOWLOG" then
+    let h ← IO.FS.Handle.mk f .append
+    h.putStrLn s!"{(← IO.monoMsNow) - t0}ms {ok} {text}"
+  if ok then
+    modify fun s => { s with lines := s.lines.push text }
+    return true
+  return false
+
+def validName (n : String) : Bool :=
+  !n.isEmpty && n != "_" && !n.contains '✝' && n.all (fun c => c.isAlphanum || c == '_' || c == '\'' || c.toNat > 127)
+
+/-- the name the next piece gets: the author's next name, else `dflt` when free, else `H1`, `H2`… / `h1`… -/
+def peekName (pure : Bool) (dflt : Option String := none) : FlatM String := do
+  let fs ← get
+  if let n :: _ := fs.names then
+    if validName n then return n
+  let st ← (ppState : EngM String)
+  if let some d := dflt then
+    if validName d && !nameUsed st d && !fs.used.contains d then return d
+  let pref := if pure then "h" else "H"
+  let mut k := 1
+  while nameUsed st s!"{pref}{k}" || fs.used.contains s!"{pref}{k}" do k := k + 1
+  return s!"{pref}{k}"
+
+def commitName (n : String) (pure : Bool) : FlatM Unit :=
+  modify fun s => { s with unnamed := if s.names.isEmpty then s.unnamed + 1 else s.unnamed,
+                           names := s.names.drop 1, used := s.used.push n, leaves := s.leaves.push (n, pure) }
+
+def tuplePat (l r : String) : String :=
+  if r.startsWith "⟨" then s!"⟨{l}, {(r.drop 1).toString}" else s!"⟨{l}, {r}⟩"
+
+/-- Destruct hypothesis `h` (at most `maxDepth` layers); returns the pattern that does it in one `icases`. -/
+partial def flatHyp (h : String) (depth : Nat := 0) (persTried : Bool := false) : FlatM String := do
+  let st ← (ppState : EngM String)
+  let (hyps, _) := pmView st
+  let some (pers, _, ty) := hyps.find? (·.2.1 == h) | leaf h
+  let limit := depth ≥ (← get).maxDepth
+  match shapeOf ty with
+  | .ex b =>
+    if limit then return ← cutLeaf h pers persTried
+    let x ← peekName true (some b)
+    let t ← (freshTmp : EngM String)
+    if ← flatRun s!"icases {h} with ⟨%{x}, {t}⟩" then
+      commitName x true
+      return tuplePat s!"%{x}" (← flatHyp t (depth + 1))
+    persOrLeaf h depth pers persTried
+  | .sep | .conj =>
+    if limit then return ← cutLeaf h pers persTried
+    let l ← (freshTmp : EngM String)
+    let r ← (freshTmp : EngM String)
+    if ← flatRun s!"icases {h} with ⟨{l}, {r}⟩" then
+      let pl ← flatHyp l (depth + 1)
+      let pr ← flatHyp r (depth + 1)
+      return tuplePat pl pr
+    persOrLeaf h depth pers persTried
+  | .pure =>
+    let n ← peekName true
+    if ← flatRun s!"icases {h} with %{n}" then
+      commitName n true
+      return s!"%{n}"
+    persOrLeaf h depth pers persTried
+  | _ =>
+    if (← get).deep > 0 && limit && (← get).names.length ≥ 2 then
+      modify fun s => { s with cut := true }
+    if (← get).deep > 0 && !limit && (← get).names.length ≥ 2 then
+      let x ← peekName true
+      let t ← (freshTmp : EngM String)
+      if ← flatRun s!"icases {h} with ⟨%{x}, {t}⟩" then
+        modify fun s => { s with deep := s.deep - 1 }
+        commitName x true
+        return tuplePat s!"%{x}" (← flatHyp t (depth + 1))
+      let l ← (freshTmp : EngM String)
+      let r ← (freshTmp : EngM String)
+      if ← flatRun s!"icases {h} with ⟨{l}, {r}⟩" then
+        modify fun s => { s with deep := s.deep - 1 }
+        let pl ← flatHyp l (depth + 1)
+        let pr ← flatHyp r (depth + 1)
+        return tuplePat pl pr
+      -- a definition that the instances do not see through: unfold it
+      let head := ((stripIprop ty).takeWhile fun c => c.isAlphanum || c == '_' || c == '.' || c == '\'').toString
+      if !head.isEmpty && !(head.get 0).isDigit then
+        if ← flatRun s!"iunfold {head} at {h}" then
+          modify fun s => { s with deep := s.deep - 1 }
+          return ← flatHyp h depth persTried
+    persOrLeaf h depth pers persTried
+where
+  leaf (h : String) : FlatM String := do
+    let n ← peekName false
+    if n != h then
+      unless ← flatRun s!"irename {h} => {n}" do
+        commitName h false
+        return h
+    commitName n false
+    return n
+  cutLeaf (h : String) (pers persTried : Bool) : FlatM String := do
+    modify fun s => { s with cut := true }
+    persOrLeaf h 1000 pers persTried
+  persOrLeaf (h : String) (depth : Nat) (pers persTried : Bool) : FlatM String := do
+    if !pers && !persTried then
+      let ty := (((pmView (← (ppState : EngM String))).1.find? (·.2.1 == h)).map (·.2.2)).getD ""
+      let known := (← (get : EngM RunState)).notPers.contains ty
+      if !known then
+        let t ← (freshTmp : EngM String)
+        if ← flatRun s!"icases {h} with #{t}" 200 then
+          return "#" ++ (← flatHyp t depth true)
+        if !ty.isEmpty then
+          modifyThe RunState fun s => { s with notPers := s.notPers.insert ty }
+    leaf h
+
+/-- Introduce the main goal (∀, wands, entailments); returns the `iintro` patterns. -/
+partial def flatIntro (pats : Array String := #[]) (fuel : Nat := 40) : FlatM (Array String) := do
+  if fuel == 0 then return pats
+  if (← get).named && (← get).names.isEmpty then return pats
+  let st ← (ppState : EngM String)
+  let (_, concl0) := pmView st
+  let concl := if concl0.startsWith "⊢ " then (concl0.drop 2).toString else concl0
+  match shapeOf concl with
+  | .all b =>
+    let x ← peekName true (some b)
+    if ← flatRun s!"iintro %{x}" then
+      commitName x true
+      flatIntro (pats.push s!"%{x}") (fuel - 1)
+    else return pats
+  | .wand =>
+    let t ← (freshTmp : EngM String)
+    if ← flatRun s!"iintro {t}" then
+      let p ← flatHyp t
+      flatIntro (pats.push p) (fuel - 1)
+    else
+      -- an implication of Lean (the goal is not an entailment yet)
+      let x ← peekName true
+      if ← flatRun s!"iintro %{x}" then
+        commitName x true
+        flatIntro (pats.push s!"%{x}") (fuel - 1)
+      else return pats
+  | _ =>
+    -- names are left: the author expects more to introduce — go under a `▷`
+    if !(← get).names.isEmpty && (stripIprop concl).startsWith "▷" then
+      modify fun s => { s with sawLater := true }
+    if (← get).later && !(← get).names.isEmpty && (stripIprop concl).startsWith "▷" then
+      if ← flatRun "iintro !>" then return ← flatIntro (pats.push "!>") (fuel - 1)
+    if (← get).deep > 0 && !(← get).names.isEmpty then
+      let x ← peekName true
+      if ← flatRun s!"iintro %{x}" then
+        modify fun s => { s with deep := s.deep - 1 }
+        commitName x true
+        return ← flatIntro (pats.push s!"%{x}") (fuel - 1)
+      let t ← (freshTmp : EngM String)
+      if ← flatRun s!"iintro {t}" then
+        modify fun s => { s with deep := s.deep - 1 }
+        let p ← flatHyp t
+        return ← flatIntro (pats.push p) (fuel - 1)
+      -- a definition in front of the goal that the instances do not see through: unfold it
+      let head := ((stripIprop concl).takeWhile fun c => c.isAlphanum || c == '_' || c == '.' || c == '\'').toString
+      if !head.isEmpty && !(head.get 0).isDigit && head != "WP" then
+        if ← flatRun s!"iunfold {head}" then
+          modify fun s => { s with deep := s.deep - 1 }
+          return ← flatIntro (pats.push s!"@unfold {head}") (fuel - 1)
+    return pats
+
+/-- Run a flat introduction/destruction. Without names: completely. With the author's names: the number
+of names decides how deep hypotheses are destructed — the shallowest reading in which every piece has a
+name (first without looking through definitions, then with). When no reading fits, the complete
+destruction is returned (its `good` is false) for the report. -/
+def flatNamed {α} (act : FlatM α) (names : List String) : EngM (α × FlatSt) := do
+  if names.isEmpty then return ← act.run { names := [] }
+  let sv ← Tactic.saveState
+  let mut sawLater := false
+  let mut full : Option (α × FlatSt × Tactic.SavedState) := none
+  for later in [false, true] do
+    if later && !sawLater then break
+    for dd in [0, 1, 2] do
+      let mut usedDeep := false
+      for d in [0, 1, 2, 3, 4, 5, 6, 99] do
+        sv.restore (restoreInfo := false)
+        let r ← act.run { names := names, named := true, maxDepth := d, deep := dd, later }
+        if r.2.good then return r
+        sawLater := sawLater || r.2.sawLater
+        usedDeep := usedDeep || r.2.deep < dd
+        -- deeper readings are the same when nothing was cut off
+        if !r.2.cut then
+          if full.isNone || r.2.leaves.size > (full.map (·.2.1.leaves.size)).getD 0 then
+            full := some (r.1, r.2, ← Tactic.saveState)
+          break
+      -- more look-throughs change nothing when none was possible
+      if dd > 0 && !usedDeep then break
+  -- no reading fits: the most complete destruction, for the report
+  match full with
+  | some (x, fs, st) => st.restore (restoreInfo := false); return (x, fs)
+  | none =>
+    sv.restore (restoreInfo := false)
+    act.run { names := names, named := true, later := true }
+
+def misfit (names : List String) (fs : FlatSt) (rep : String) : String :=
+  s!"`as {" ".intercalate names}`: {names.length} name(s) fit no reading of this (give one name per piece, or one name for a hypothesis you want whole; `_` for a piece you do not need). Completely destructed there are {fs.leaves.size} piece(s), in order:\n{rep}"
+
+/-- the pieces a flow step produced, with their types (for reports) -/
+def leavesReport (leaves : Array (String × Bool)) : EngM String := do
+  let st ← ppState
+  let (hyps, _) := pmView st
+  let lctx := ((st.splitOn "\n\n").headD "").splitOn "\n"
+  let mut out : Array String := #[]
+  for (n, pure) in leaves do
+    if pure then
+      let l := (lctx.find? fun l => l.startsWith s!"{n} : " || (l.splitOn s!" {n} : ").length > 1).getD ""
+      let ty := ((l.splitOn " : ").drop 1 |> " : ".intercalate)
+      out := out.push s!"  {n} : {ty.take 160}   (pure)"
+    else
+      let ty := match hyps.find? (·.2.1 == n) with | some (_, _, t) => t | none => ""
+      out := out.push s!"  {n} : {ty.take 200}"
+  return "\n".intercalate out.toList
+
+def isRawIntro (kw : String) : Bool :=
+  ["iintro", "intro", "intros", "rintro", "istart", "induction", "revert", "irevert", "flat", "iintros"].contains kw
+
+/-- Use the one-line form `combined` when it reproduces the state reached step by step; otherwise keep the
+steps. `sv` is the state before, the current state is the one after the steps. Returns the text. -/
+def chooseText (sv : Tactic.SavedState) (combined : String) (steps : Array String) : EngM String := do
+  let after ← Tactic.saveState
+  if (combined.splitOn "@unfold").length > 1 then return "\n".intercalate steps.toList
+  let pp ← ppState
+  sv.restore (restoreInfo := false)
+  if (← tryText combined) && (← ppState) == pp then return combined
+  after.restore (restoreInfo := false)
+  return "\n".intercalate steps.toList
+
+/-- Flow mode: introduce and destruct the goal at the start of the script / of a `·` block (unless the
+author starts with an introduction of their own). The text is inserted at byte `at`. -/
+def flowEnter (pos col : Nat) (stepSrcs : Array String) : EngM Bool := do
+  let cfg ← read
+  unless cfg.flow && !cfg.noEnter do return false
+  if (← Tactic.getUnsolvedGoals).isEmpty then return false
+  let sv ← Tactic.saveState
+  let (pats, fs) ← (flatIntro).run { names := [] }
+  if pats.isEmpty then
+    sv.restore (restoreInfo := false)
+    return false
+  -- A script that introduces the goal itself (an intro step before any step that uses a name of the
+  -- introduced state) starts from the goal as stated.
+  let names := fs.leaves.map (·.1)
+  let mut own := false
+  let mut first := true
+  for src in stepSrcs do
+    let kw := firstWord src
+    if ["iintro", "intro", "intros", "rintro", "istart", "iintros"].contains kw || (first && isRawIntro kw) then
+      own := true
+      break
+    first := false
+    let words := (src.split fun c => !(c.isAlphanum || c == '_' || c == '\'' || c.toNat > 127)).toList.map (·.toString)
+    if names.any (words.contains ·) then break
+  if own then
+    sv.restore (restoreInfo := false)
+    return false
+  let text ← chooseText sv ("iintro " ++ " ".intercalate pats.toList) fs.lines
+  addEditQ pos pos (reindent text col ++ "\n" ++ "".pushn ' ' col)
+  -- true: the script uses none of the introduced names (it may be written for the goal as stated)
+  let all := " ".intercalate stepSrcs.toList
+  let words := (all.split fun c => !(c.isAlphanum || c == '_' || c == '\'' || c.toNat > 127)).toList.map (·.toString)
+  return !(fs.leaves.filter (!·.2)).any fun (n, _) => words.contains n
+
+/-- resource lists to try for `T : r1 r2 …`: as written, the hypotheses in other orders, all in one group -/
+def specVariants (res : Array String) : Array String := Id.run do
+  if res.isEmpty then return #[""]
+  let join (xs : Array String) : String := " $$ " ++ " ".intercalate xs.toList
+  let mut out : Array String := #[join res]
+  let hidx := (List.range res.size).filter fun i => !(res[i]!).startsWith "%" && !(res[i]!).startsWith "["
+  let hs := hidx.map (res[·]!)
+  let withHyps (perm : List String) : Array String := Id.run do
+    let mut r := res
+    for (i, h) in hidx.zip perm do r := r.set! i h
+    return r
+  if hs.length == 2 then
+    out := out.push (join (withHyps [hs[1]!, hs[0]!]))
+  if hs.length == 3 then
+    for p in [[2,1,0],[1,0,2],[0,2,1]] do
+      out := out.push (join (withHyps (p.map (hs[·]!))))
+  if hs.length ≥ 2 then
+    if hs.length == res.size - (res.filter (·.startsWith "%")).size then
+      let pures := (res.filter (·.startsWith "%"))
+      out := out.push (join (pures.push ("[" ++ " ".intercalate hs ++ "]")))
+  return out
+
+/-- hypothesis names in a proof-mode goal: the `name` annotations of its context (no pretty-printing) -/
+partial def hypNamesOf (e : Expr) (acc : Array String) : Array String :=
+  match e with
+  | .mdata d b =>
+    match d.find `name with
+    | some (.ofName n) => acc.push n.toString
+    | _ => hypNamesOf b acc
+  | .app f a => hypNamesOf a (hypNamesOf f acc)
+  | _ => acc
+
+def goalHyps (g : MVarId) : EngM (Array String) := do
+  if let some h := (← get).hypsOf[g]? then return h
+  let h := hypNamesOf (← instantiateMVars (← g.getType)) #[]
+  modify fun s => { s with hypsOf := s.hypsOf.insert g h }
+  return h
+
+/-- After a step on main goal `g0`: record for every goal it created which hypotheses of `g0` are gone. -/
+def trackGone (g0 : MVarId) (before : List MVarId) (line : Nat) (src : String) : EngM Unit := do
+  let h0 ← goalHyps g0
+  let inherited := ((← get).gone[g0]?).getD #[]
+  for g in (← Tactic.getUnsolvedGoals) do
+    if before.contains g then continue
+    let hg ← goalHyps g
+    let mut gn := inherited.filter fun (n, _, _) => !hg.contains n
+    for n in h0 do
+      if !hg.contains n && !n.startsWith "_f" && !gn.any (·.1 == n) then gn := gn.push (n, line, src)
+    modify fun s => { s with gone := s.gone.insert g gn }
+
+/-- Names used in `src` that an earlier step removed from the context of goal `g`. -/
+def goneNote (g : MVarId) (src : String) : EngM String := do
+  let gn := ((← get).gone[g]?).getD #[]
+  if gn.isEmpty then return ""
+  let words := (src.split fun c => !(c.isAlphanum || c == '_' || c == '\'' || c.toNat > 127)).toList.map (·.toString)
+  let hits := gn.filter fun (n, _, _) => words.contains n
+  if hits.isEmpty then return ""
+  return "\n" ++ "\n".intercalate (hits.toList.map fun (n, l, s) =>
+    s!"(hypothesis `{n}` is not in the context of this goal any more: L{l} `{s.take 80}` used it up or gave it to another goal)")
+
+/-- A flow step `use T : R… as N…` / `get T : R… as N…`: find the IPM tactic that does it, destruct what
+it yields, and write the plain tactics into the script. -/
+def runFlow (t : Syntax) (isGet : Bool) (_nextKw : String) : EngM Bool := do
+  let cfg ← read
+  let (a, b) := stxRange t
+  let col := colOf cfg a
+  let line := lineOf cfg a
+  let srcLine := ((sub cfg.script a b).takeWhile (· != '\n')).toString
+  let piece (x : Syntax) : String := let (p, q) := stxRange x; collapseWs (sub cfg.script p q)
+  let term := piece t[1]
+  let res0 : Array String := if t[2].getNumArgs > 0 then t[2][1].getArgs.map piece else #[]
+  let names : List String := if t[3].getNumArgs > 0 then (t[3][1].getArgs.map piece).toList else []
+  let sv ← Tactic.saveState
+  let gs0 ← Tactic.getUnsolvedGoals
+  let st0 ← ppState
+  let (hyps0, _) := pmView st0
+  -- fallback: a resource that is a Lean hypothesis (a pure fact, a variable) is passed as `%h`
+  let lctxNames ← (do
+    let some g := gs0.head? | pure #[]
+    g.withContext do
+      return (← getLCtx).foldl (fun acc d => if d.isImplementationDetail then acc else acc.push d.userName.toString) #[])
+  let res := res0.map fun r =>
+    if !r.startsWith "%" && !r.startsWith "[" && !hyps0.any (·.2.1 == r) && lctxNames.contains r then "%" ++ r else r
+  let variants := specVariants res0 ++ (if res != res0 then specVariants res else #[])
+  let isHyp := hyps0.any (·.2.1 == term)
+  let tmp ← freshTmp
+  let mk (v : String) : String :=
+    if isGet then (if isHyp then s!"icases {term}{v} with {tmp}" else s!"ihave {tmp} := {term}{v}")
+    else s!"iapply {term}{v}"
+  -- 1. the tactic itself: the resources as written; in other orders or as one group when the error is
+  -- about the resources (not when the lemma does not fit or does not elaborate)
+  let mut hv : Option (String × Option String) := none
+  let primary := mk variants[0]!
+  let mut err0 : Option StepErr := none
+  match ← tryTextErr primary 6000 with
+  | none => hv := some (primary, some variants[0]!)
+  | some e => err0 := some e
+  let resIssue (e : Option StepErr) : Bool :=
+    let msg := (e.map (·.msg)).getD ""
+    ["IntoWand", "hypothesis", "cannot frame", "spatial context"].any fun k => (msg.splitOn k).length > 1
+  if hv.isNone && resIssue err0 then
+    for v in variants.extract 1 variants.size do
+      if hv.isNone then
+        if ← tryText (mk v) 6000 then hv := some (mk v, some v)
+  let concl0 := (pmView st0).2
+  let isWp := ((stripIprop concl0).splitOn "WP ").length > 1 || ((stripIprop concl0).splitOn "WPi ").length > 1
+  if hv.isNone && (isGet || isWp) then
+    -- `wp_apply` binds an evaluation context; `imod` gives the term the goal's modality to elaborate against
+    let alt := if isGet then "imod" else "wp_apply"
+    let sfx := if isGet then s!" with {tmp}" else ""
+    let mut errA : Option StepErr := none
+    match ← tryTextErr s!"{alt} {term}{variants[0]!}{sfx}" 6000 with
+    | none => hv := some (s!"{alt} {term}{variants[0]!}{sfx}", some variants[0]!)
+    | some e => errA := some e
+    if hv.isNone && resIssue errA then
+      for v in variants.extract 1 variants.size do
+        if hv.isNone then
+          if ← tryText s!"{alt} {term}{v}{sfx}" 6000 then hv := some (s!"{alt} {term}{v}{sfx}", some v)
+  if hv.isNone then
+    match err0 with
+    | none => pure ()
+    | some err =>
+      let ne := (← get).edits.size
+      modify fun st => { st with partial? := none }
+      if ← tryRepairs t err false (src? := some primary) then
+        -- the repair recorded its text as an edit of this step: take it back (it is extended below)
+        let eds := (← get).edits
+        hv := some (dedent ((eds[ne]?.map (·.text)).getD primary) col, none)
+        modify fun st => { st with edits := st.edits.extract 0 ne }
+      else
+        modify fun st => { st with partial? := none }
+        let extra := if variants.size > 1 then
+          "\n(the hypotheses after `:` were also tried in the other orders and as one group)" else ""
+        let lem ← try usedLemmaSigs srcLine catch _ => pure ""
+        addFail line srcLine s!"as `{primary.replace tmp "_"}`: {err.msg}{extra}" st0 lem
+        return false
+  let some (headText0, v?) := hv | return false
+  if isGet then
+    -- 2. destruct the result (in the goal that holds it: premises given as `[..]` come first)
+    let getWith (headTxt : String) : EngM (Option (String × FlatSt × Bool × String)) := do
+      sv.restore (restoreInfo := false)
+      unless ← tryText headTxt 6000 do return none
+      let gs1 ← Tactic.getUnsolvedGoals
+      let mut holder : Option MVarId := none
+      let mut ty := ""
+      for g in gs1 do
+        if holder.isNone then
+          if let some (_, _, ty') := (pmView ((← Meta.ppGoal g).pretty 110)).1.find? (·.2.1 == tmp) then
+            holder := some g
+            ty := ty'
+      let focused := holder.isSome && holder != gs1.head?
+      if focused then Tactic.setGoals [holder.get!]
+      let (pat, fs) ← flatNamed (flatHyp tmp) names
+      return some (pat, fs, focused, stripIprop ty)
+    let some r1 ← getWith headText0
+      | do addFail line srcLine s!"internal: `{headText0}` failed" st0; return false
+    let mut headText := headText0
+    let mut r := r1
+    -- a modality in front of the result is eliminated when the goal allows it
+    let modal := ["|==>", "|={", "◇", "▷", "fupd ", "bupd "].any (r1.2.2.2.startsWith ·)
+    if let some v := v? then
+      if (modal || !r1.2.1.good) && !headText0.startsWith "imod" then
+        let m := s!"imod {term}{v} with {tmp}"
+        match ← getWith m with
+        | some r2 =>
+          if r2.2.1.good || !r1.2.1.good then
+            headText := m
+            r := r2
+          else
+            r := (← getWith headText0).getD r1
+        | none => r := (← getWith headText0).getD r1
+    let (pat, fs, focused, _) := r
+    if !fs.good then
+      let rep ← leavesReport fs.leaves
+      sv.restore (restoreInfo := false)
+      addFail line srcLine (misfit names fs rep) st0
+      return false
+    if focused then
+      sv.restore (restoreInfo := false)
+      let text := replaceWord headText tmp pat
+      unless ← tryText text 6000 do
+        addFail line srcLine s!"internal: `{text}` failed" st0
+        return false
+      addEditQ a b (reindent text col)
+      return true
+    let text ← chooseText sv (replaceWord headText tmp pat) (#[headText] ++ fs.lines)
+    addEditQ a b (reindent text col)
+    return true
+  else
+    -- 2. with names: introduce the goal the application left
+    let mut headText := headText0
+    let mut newGoals := (← Tactic.getUnsolvedGoals).filter fun g => !gs0.contains g
+    if newGoals.length > 1 && !names.isEmpty && !headText.startsWith "wp_apply" then
+      -- several goals: `wp_apply` designates one (the last, the continuation)
+      if let some v := v? then
+        let after ← Tactic.saveState
+        sv.restore (restoreInfo := false)
+        if ← tryText s!"wp_apply {term}{v}" 6000 then
+          headText := s!"wp_apply {term}{v}"
+          newGoals := (← Tactic.getUnsolvedGoals).filter fun g => !gs0.contains g
+        else after.restore (restoreInfo := false)
+    let mut text := headText
+    if names.isEmpty then
+      pure ()
+    else if newGoals.length > 1 then
+      unless headText.startsWith "wp_apply" do
+        let stH ← ppState
+        sv.restore (restoreInfo := false)
+        addFail line srcLine s!"`as {" ".intercalate names}`: this leaves {newGoals.length} goals, so there is no single goal to introduce — write one `·` block per goal and name what each introduces with `flat …`" stH
+        return false
+      Tactic.setGoals [newGoals.getLast!]
+      let stH ← ppState
+      let (pats, fs) ← flatNamed (flatIntro) names
+      if !fs.good then
+        let rep ← leavesReport fs.leaves
+        sv.restore (restoreInfo := false)
+        addFail line srcLine (misfit names fs rep) stH
+        return false
+      sv.restore (restoreInfo := false)
+      text := headText ++ " with " ++ " ".intercalate pats.toList
+      unless ← tryText text 6000 do
+        addFail line srcLine s!"internal: `{text}` failed" stH
+        return false
+    else if newGoals.length == 1 && (← Tactic.getUnsolvedGoals).head? == newGoals.head? then
+      let svH ← Tactic.saveState
+      let stH ← ppState
+      let (pats, fs) ← flatNamed (flatIntro) names
+      if !fs.good then
+        let rep ← leavesReport fs.leaves
+        sv.restore (restoreInfo := false)
+        addFail line srcLine (misfit names fs rep ++ "\n(a goal under a modality other than `▷` is not introduced: `imodintro` first, then `flat …`)") stH
+        return false
+      if !pats.isEmpty then
+        let itext ← chooseText svH ("iintro " ++ " ".intercalate pats.toList) fs.lines
+        text := text ++ "\n" ++ itext
+    else
+      sv.restore (restoreInfo := false)
+      addFail line srcLine s!"`as {" ".intercalate names}`: this step leaves no new goal to introduce (it closes the goal)" st0
+      return false
+    addEditQ a b (reindent text col)
+    return true
+
+/-- `flat N…`: introduce the goal and destruct what it introduces, naming the pieces in order. -/
+def runFlat (t : Syntax) : EngM Bool := do
+  let cfg ← read
+  let (a, b) := stxRange t
+  let col := colOf cfg a
+  let line := lineOf cfg a
+  let srcLine := ((sub cfg.script a b).takeWhile (· != '\n')).toString
+  let names : List String := (t[1].getArgs.map fun x =>
+    let (p, q) := stxRange x; collapseWs (sub cfg.script p q)).toList
+  let sv ← Tactic.saveState
+  let st0 ← ppState
+  let (pats, fs) ← flatNamed (flatIntro) names
+  if !fs.good && !names.isEmpty then
+    let rep ← leavesReport fs.leaves
+    sv.restore (restoreInfo := false)
+    let what := if fs.leaves.isEmpty then "there is nothing to introduce in this goal (no ∀, wand or `▷` in front)"
+      else misfit names fs rep
+    addFail line srcLine what st0
+    return false
+  if pats.isEmpty then
+    addEditQ a b "skip"
+    return true
+  let text ← chooseText sv ("iintro " ++ " ".intercalate pats.toList) fs.lines
+  addEditQ a b (reindent text col)
+  return true
+
 mutual
 partial def runSeq (seq : Syntax) (finish : EngM Bool := pure true) : EngM Bool :=
   runFrom (seqItems seq) 0 finish
+
+/-- Run the block `inner` on goal `g` alone, step by step; what it leaves open is reported and admitted. -/
+partial def runBlock (g : MVarId) (inner : Syntax) : EngM Unit := do
+  let cfg ← read
+  Tactic.setGoals [g]
+  let items := seqItems inner
+  let (la, le) := stxRange items.back!
+  let fin : EngM Bool := do
+    if (← Tactic.getUnsolvedGoals).isEmpty then return true
+    if ← timed "closersBlock" (tryClosers le (colOf cfg (stxRange items[0]!).1)) then return true
+    addFail (lineOf cfg la) "(end of this `·` block)" "unsolved goals at the end of this block" (← ppState)
+    return false
+  let _ ← runSeq inner fin
+  for g in (← Tactic.getUnsolvedGoals) do
+    try g.admit catch _ => pure ()
+
+/-- Flow mode: step into the branches of `case t x => …`, `next x => …` and `induction/cases … with | c x => …`
+(so that flow steps, repairs and reports work inside them). False: run the step as a whole. -/
+partial def stepInto (t : Syntax) : EngM Bool := do
+  let cfg ← read
+  let (a, b) := stxRange t
+  let k := t.getKind
+  if k == ``Lean.Parser.Tactic.case || (firstWord (sub cfg.script a b)) == "next" then
+    let some inner := findKind? ``Parser.Tactic.tacticSeq t | return false
+    let (ia, _) := stxRange inner
+    let head := (sub cfg.script a ia).trimAscii.toString
+    unless head.endsWith "=>" do return false
+    let head := (head.dropEnd 2).toString.trimAscii.toString
+    if head.contains '|' then return false
+    let args := if head.startsWith "case" then (head.drop 4).toString else "_" ++ (head.drop 4).toString
+    let sv ← Tactic.saveState
+    unless ← tryText s!"case' {args} => skip" do
+      sv.restore (restoreInfo := false)
+      return false
+    let gs ← Tactic.getUnsolvedGoals
+    let some g := gs.head? | return false
+    runBlock g inner
+    Tactic.setGoals gs.tail!
+    return true
+  if k == ``Lean.Parser.Tactic.induction || k == ``Lean.Parser.Tactic.cases || k == `Iris.ProofMode.iinduction
+      || (firstWord (sub cfg.script a b)) == "iinduction" then
+    let rec alts (stx : Syntax) (acc : Array Syntax) : Array Syntax :=
+      if stx.getKind == ``Lean.Parser.Tactic.inductionAlt then acc.push stx else
+      match stx with
+      | .node _ _ args => args.foldl (fun acc c => alts c acc) acc
+      | _ => acc
+    let as := alts t #[]
+    flog s!"stepInto {k} alts={as.size}"
+    if as.isEmpty then return false
+    -- every branch: one constructor name, a tactic block
+    let mut info : Array (String × Syntax) := #[]
+    for alt in as do
+      let rhs := alt[alt.getNumArgs - 1]
+      let some seq := findKind? ``Parser.Tactic.tacticSeq rhs | return false
+      let (la, _) := stxRange alt
+      let (ra, _) := stxRange seq
+      let lhs := (sub cfg.script la ra).trimAscii.toString
+      unless lhs.endsWith "=>" do return false
+      let lhs := (lhs.dropEnd 2).toString.trimAscii.toString
+      if ((lhs.splitOn "|").length != 2) then return false
+      let name := (((lhs.drop 1).toString.trimAscii.toString.splitOn " ").headD "").replace "@" ""
+      if name == "_" || name.isEmpty || name.endsWith "=>" then return false
+      info := info.push (name, seq)
+    -- the step with `?_` for every branch
+    let mut text := ""
+    let mut pos := a
+    for (_, seq) in info do
+      let (ra, rb) := stxRange seq
+      text := text ++ sub cfg.script pos ra ++ "?_"
+      pos := rb
+    text := dedent (text ++ sub cfg.script pos b) (colOf cfg a)
+    let sv ← Tactic.saveState
+    let gs0 ← Tactic.getUnsolvedGoals
+    if let some e ← tryTextErr text then
+      flog s!"stepInto: holes failed: {e.msg.take 300}\n{text}"
+      sv.restore (restoreInfo := false)
+      return false
+    let gs1 ← Tactic.getUnsolvedGoals
+    let newGoals := gs1.filter fun g => !gs0.contains g
+    let rest := gs1.filter fun g => gs0.contains g
+    if newGoals.length != info.size then
+      flog s!"stepInto: {newGoals.length} goals for {info.size} branches"
+      sv.restore (restoreInfo := false)
+      return false
+    let mut pairs : Array (MVarId × Syntax) := #[]
+    let mut left := newGoals
+    for (name, seq) in info do
+      let some g ← left.findM? (fun g => do
+          let tag ← g.getTag
+          return tag.eraseMacroScopes.toString.splitOn "." |>.getLast! |> (· == (name.splitOn ".").getLast!))
+        | do flog s!"stepInto: no goal tagged {name}: {← newGoals.mapM (·.getTag)}"; sv.restore (restoreInfo := false); return false
+      left := left.filter (· != g)
+      pairs := pairs.push (g, seq)
+    for (g, seq) in pairs do
+      runBlock g seq
+    Tactic.setGoals rest
+    return true
+  return false
 
 /-- Run `items[i:]`, then `finish`. A step `first | a | b` is a backtracking choice point: the
 alternative is kept only if the rest of the sequence (and `finish`) succeeds with it. -/
@@ -968,7 +1773,23 @@ partial def runFrom (items : Array Syntax) (i : Nat) (finish : EngM Bool) : EngM
         set rs
       return false
     let rsPre ← get
-    let ok ← runStep t (i + 1 == items.size)
+    let nextKw := if h2 : i + 1 < items.size then
+        let (na, nb) := stxRange items[i + 1]
+        firstWord (sub cfg.script na nb)
+      else ""
+    let (ta, tb) := stxRange t
+    let stepSrc := sub cfg.script ta tb
+    if cfg.flow then discard <| goalHyps gs.head!
+    let ok ← runStep t (i + 1 == items.size) nextKw
+    if cfg.flow then
+      if ok then
+        trackGone gs.head! gs (lineOf cfg ta) ((stepSrc.takeWhile (· != '\n')).toString)
+      else if (← get).fails.size > rsPre.fails.size then
+        let note ← goneNote gs.head! stepSrc
+        if !note.isEmpty then
+          modify fun st => { st with fails := st.fails.modify (st.fails.size - 1) fun f =>
+            if (f.msg.splitOn "is not in the context of this goal any more").length > 1 then f
+            else { f with msg := f.msg ++ note } }
     if !ok then
       if cfg.repair && i + 1 < items.size && !cfg.speculating then
         let rsFail ← get
@@ -1009,23 +1830,25 @@ partial def runFrom (items : Array Syntax) (i : Nat) (finish : EngM Bool) : EngM
     runFrom items (i + 1) finish
   else finish
 
-partial def runStep (t : Syntax) (isLast : Bool) : EngM Bool := do
+partial def runStep (t : Syntax) (isLast : Bool) (nextKw : String := "") : EngM Bool := do
   let cfg ← read
   let (a, b) := stxRange t
-  if t.getKind == ``cdot then
+  if cfg.flow && (sub cfg.script a b).trimAscii.toString == "iframe" then
+    -- the tool keeps persistent hypotheses in the intuitionistic context: `iframe` uses them as well
+    let ok ← tryText "iframe ∗ #"
+    if ok then
+      addEditQ a b "iframe ∗ #"
+      return true
+  if cfg.flow then
+    let into ← stepInto t
+    if into then return true
+  if t.getKind == `AiPM.flowUse || t.getKind == `AiPM.flowGet then
+    timed "flow" (runFlow t (t.getKind == `AiPM.flowGet) nextKw)
+  else if t.getKind == `AiPM.flowFlat then
+    timed "flow" (runFlat t)
+  else if t.getKind == ``cdot then
     let gs ← Tactic.getUnsolvedGoals
-    Tactic.setGoals [gs.head!]
-    let inner := (findKind? ``Parser.Tactic.tacticSeq t).getD t[1]
-    let items := seqItems inner
-    let (la, le) := stxRange items.back!
-    let fin : EngM Bool := do
-      if (← Tactic.getUnsolvedGoals).isEmpty then return true
-      if ← timed "closersBlock" (tryClosers le (colOf cfg (stxRange items[0]!).1)) then return true
-      addFail (lineOf cfg la) "(end of this `·` block)" "unsolved goals at the end of this block" (← ppState)
-      return false
-    let _ ← runSeq inner fin
-    for g in (← Tactic.getUnsolvedGoals) do
-      try g.admit catch _ => pure ()
+    runBlock gs.head! ((findKind? ``Parser.Tactic.tacticSeq t).getD t[1])
     Tactic.setGoals gs.tail!
     return true
   else if (firstWord (sub cfg.script a b)).takeWhile (· != '?') == "ibubble" then
@@ -1198,6 +2021,7 @@ structure ReqCfg where
   /-- only elaborate the declaration with the scripts filled in (no stepwise run, nothing else touches the
   environment first — e.g. no equation lemma is realized before the check) -/
   checkOnly : Bool := false
+  flow : Bool := false
 
 /-- Run a parsed script on a hole. Returns (success, repairedScript, notes, fails, openState). -/
 def runParsed (h : HoleInfo) (script : String) (seq : Syntax) (pmctx : Parser.ParserModuleContext)
@@ -1209,7 +2033,8 @@ def runParsed (h : HoleInfo) (script : String) (seq : Syntax) (pmctx : Parser.Pa
   let noSkip := (← IO.getEnv "IPX_SKIP").isNone
   let noAssume := (← IO.getEnv "IPX_NO_ASSUME").isSome
   let cfg : IpX.Cfg := {
-    skipRepair := !noSkip, assumeHave := !noAssume,
+    skipRepair := !noSkip, assumeHave := !noAssume, flow := rc.flow,
+    noEnter := (← IO.getEnv "IPX_NOENTER").isSome,
     script := script, fileMap := FileMap.ofString script, pmctx := pmctx, closers := rc.closers,
     preps := rc.preps, alts := rc.alts, aliases := rc.aliases, nameIndex := rc.nameIndex,
     tokIndex := rc.tokIndex,
@@ -1220,10 +2045,28 @@ def runParsed (h : HoleInfo) (script : String) (seq : Syntax) (pmctx : Parser.Pa
       let ((ok, openSt), rs) ← (do
           let items := seqItems seq
           let (_, le) := stxRange items.back!
+          let (fa, fb) := stxRange items[0]!
+          let _ := fb
+          let sv0 ← Tactic.saveState
+          let rs0 ← get
+          let unsure ← IpX.timed "flow" (IpX.flowEnter fa (IpX.colOf cfg fa)
+            (items.map fun it => let (x, y) := IpX.stxRange it; IpX.sub script x y))
           let fin : EngM Bool := do
             if (← Tactic.getUnsolvedGoals).isEmpty then return true
             timed "closersEnd" (tryClosers le (colOf cfg (stxRange items[0]!).1))
-          let ok ← IpX.runSeq seq fin
+          let mut ok ← IpX.runSeq seq fin
+          if unsure && (!ok || (← get).failed) then
+            -- the script names no introduced hypothesis and fails: it may be written for the goal as
+            -- stated — run it that way, and keep that run when it works
+            let sv1 ← Tactic.saveState
+            let rs1 ← get
+            sv0.restore (restoreInfo := false)
+            set rs0
+            let ok2 ← withReader (fun c => { c with noEnter := true }) (IpX.runSeq seq fin)
+            if ok2 && !(← get).failed then ok := ok2
+            else
+              sv1.restore (restoreInfo := false)
+              set rs1
           let rem ← Tactic.getUnsolvedGoals
           let mut openSt := ""
           if !rem.isEmpty && !(← get).failed then
@@ -1437,7 +2280,8 @@ unsafe def main (args : List String) : IO UInt32 := do
         | _ => (m, t)
   let allowSorry := (req.getObjValAs? Bool "allowSorry").toOption.getD false
   let searchHb := (req.getObjValAs? Nat "searchHb").toOption.getD 4000
-  let rcBase : ReqCfg := { allowSorry, envPre := cst.env, closers, preps, alts, aliases, nameIndex := {}, tokIndex := {}, maxRepairs, repair, searchHb }
+  let flow := (req.getObjValAs? Bool "flow").toOption.getD false
+  let rcBase : ReqCfg := { allowSorry, envPre := cst.env, closers, preps, alts, aliases, nameIndex := {}, tokIndex := {}, maxRepairs, repair, searchHb, flow }
   let getRc (rc : ReqCfg) : ReqCfg :=
     if rc.repair then { rc with nameIndex := idxTask.get.1, tokIndex := idxTask.get.2 } else rc
   let rc0 := rcBase
@@ -1517,6 +2361,7 @@ unsafe def main (args : List String) : IO UInt32 := do
             let rc := { rc0 with
               repair := (rq.getObjValAs? Bool "repair").toOption.getD rc0.repair
               checkOnly := (rq.getObjValAs? Bool "checkOnly").toOption.getD false
+              flow := (rq.getObjValAs? Bool "flow").toOption.getD rc0.flow
               closers := (rq.getObjValAs? (Array String) "closers").toOption.getD rc0.closers
               maxRepairs := (rq.getObjValAs? Nat "maxRepairs").toOption.getD rc0.maxRepairs }
             pure (header (← process cs rc))

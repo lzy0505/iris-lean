@@ -153,7 +153,8 @@ def run_task(task, args, arm, armdir, hook):
                   nholes=len(task["holes"]))
     if hook:
         fields.update(hook.extra(task, ws, args.tree, fields))
-    prompt = open(f"{armdir}/{arm['prompt']}").read().format(**fields)
+    # a hook may pick another template of its arm for this task (`_prompt`)
+    prompt = open(f"{armdir}/{fields.pop('_prompt', None) or arm['prompt']}").read().format(**fields)
     open(f"{outdir}/prompt.txt", "w").write(prompt)
     prep = time.time() - tprep
     kod = bool(arm.get("kill_on_done"))

@@ -108,6 +108,87 @@ twice in a row in only 14 % of the cases).
 Conclusion: with this model the remaining cost is deciding what to do (which lemma, what the state looks
 like after a step), not writing it down; a different surface notation is bounded by a few percent.
 
+## A notation specialised for AI and separation logic (arm `n1`): built and A/B-tested
+
+The measurements above bound the gain of a new notation at a few percent. This section is the test of that
+prediction: the notation was built in full and compared with the current mode (`h8`) by codex runs.
+
+### Design
+
+Three steps replace the bookkeeping of a separation-logic proof (introduction, destructuring patterns,
+`□`/pure/spatial sorting, modality elimination, the order of resources). The engine expands them into plain
+proof-mode tactics, so final proofs contain no new syntax and compile as fast as before
+(`aipm/AiPM/Flow.lean` is syntax only; the semantics is in `ipx/IpX.lean`).
+
+| step | meaning | expands to |
+|---|---|---|
+| `use T : R… as N…` | apply lemma/hypothesis `T` to the goal, spending the hypotheses `R…` on its premises; with `as`, the remaining goal is introduced and `N…` name what that adds | `iapply T $$ R…` (resources also tried in other orders or as one group when the error is about them; `wp_apply` on WP goals), then intro lines |
+| `get T : R… as N…` | the same, but the conclusion of `T` is added to the context; `get H as a b` destructs `H` | `icases`/`ihave … := T $$ R…`, or `imod` when the result is under a modality the goal can eliminate |
+| `flat N…` | introduce the goal (∀, →, -∗) | `iintro …` |
+
+* **Names without patterns.** `N…` are plain identifiers in order of appearance, for variables, pure facts and
+  hypotheses alike; there is no `%`, `#` or `⟨⟩`. Their number selects how far to destruct: the shallowest
+  reading in which every piece has a name (also through definitions, by `iunfold`). Pure pieces go to the Lean
+  context and persistent ones to the persistent context automatically. When the names fit no reading the
+  error lists the pieces.
+* **Flat start state.** The goal is introduced and destructed completely before the first step (`H1`…,
+  `h1`…, binder names for variables), and the prompt shows that state. A script that starts with its own
+  introduction, or that fails and names none of the introduced hypotheses, runs on the goal as stated.
+* **Resource flow in error messages.** The engine tracks per goal which hypotheses disappeared at which
+  line; a later use reports "hypothesis `H` is not in the context of this goal any more: L5 `…` used it up or
+  gave it to another goal".
+* Classic tactics remain available and can be mixed with the steps.
+
+### Checks without AI
+
+`flowtrans.py` rewrites the reference proofs mechanically into the three steps (2813 lines in 808 proofs);
+`IPX_NOENTER=1 IPX_FLOW=1 TRANS=1 refcheckx.py` runs them: 753 of the 808 translated proofs are accepted
+(the rest are mostly translation artefacts, e.g. a shallow pattern rewritten as too few names). The control
+path is unchanged (863 of 863 reference proofs accepted by the engine, 856 by the final check, as before).
+
+### Result: the notation is slower and costlier than the current mode
+
+Paired codex runs, both arms at the same time on the same tasks, per task solved by both
+(`abstats.py`; 95 % bootstrap interval of the paired difference; cost units as above):
+
+| run | arm | solved | wall s | cost units | failed checks | model calls | tool time s | first script accepted |
+|---|---|---|---|---|---|---|---|---|
+| dev, first version (98 pairs) | `h8` | 100/100 | 30.5 | 25.0k | 2.21 | 3.89 | 2.6 | 43 % |
+| | `n1` | 98/100 | 33.9 | 29.4k | 2.38 | 4.58 | 4.0 | 37 % |
+| dev, after fixes (100 pairs) | `h8` | 100/100 | 25.4 | 25.2k | 1.98 | 3.80 | 1.6 | 40 % |
+| | `n1` | 100/100 | 31.1 | 30.6k | 2.66 | 4.78 | 3.1 | 35 % |
+| **held-out (299 pairs)** | `h8` | 300/300 | 30.9 | 26.6k | 2.24 | 4.03 | 2.1 | 38 % |
+| | `n1` | 300/300 | 34.0 | 28.4k | 2.28 | 4.22 | 3.5 | 32 % |
+
+Held-out differences `n1` − `h8`: wall +3.2 s (+10 %, interval [+0.4, +6.2]), cost +1.8k (+7 %,
+[−0.1k, +3.8k]), tool time +1.4 s [+0.7, +2.2]; failed checks and model calls do not differ
+(+0.04 [−0.22, +0.30], +0.19 [−0.19, +0.56]). On the 188 pairs in which neither run hit a rate limit:
+wall +17 % [+1.0 s, +7.9 s], cost +11 % [+0.1k, +5.7k]. The 300 held-out tasks are a random sample of the
+613 test tasks, run once, after all changes to the notation (one pair is left out: an infrastructure
+failure in the control run); the two dev failures of the first version were
+a harness bug (fixed), not unsolved proofs.
+
+What the logs show (second dev run, 100 tasks):
+
+* The model takes the notation up without trouble: it uses the new steps in 83 % of the tasks (16 % of all
+  script lines), and first scripts are shorter (188 vs 234 characters, 7.1 vs 9.6 lines).
+* It does not get more right: the first script is accepted in 35 % of the tasks against 40 %, and there are
+  2.66 failed checks per task against 1.98. Winning scripts are not shorter (473 vs 420 characters).
+* The new steps fail for the same reasons as the lines they replace: of 58 failures on a `use`/`get`/`flat`
+  line, 14 are a lemma that does not match the goal, 13 an unknown name, 12 a premise of another form;
+  only 10 are names that fit no reading.
+* What the tool hides, the model has to look up: checks that only display the state (a partial script, no
+  error) go from 0.06 to 0.27 per task, and names used in classic lines that do not exist from 11 to 23
+  (tool-given names such as `H1` versus the model's own habit).
+* The engine does more work per check (name-count search, resource orders): 3.1 s tool time per task
+  against 1.6 s, after two rounds of optimisation.
+
+Conclusion: the notation does not pay. On held-out tasks it needs as many attempts as the current mode and
+is about 10 % slower, most of it engine time for the naming search and the rest a lower first-script
+acceptance. The model writes proof-mode patterns reliably; taking them away removes little text and makes
+the state after each step less predictable for it. `n1` stays in the repository as a measured negative
+result; `h8` remains the proof mode to use.
+
 ## Layout
 
 | file | purpose |
@@ -119,7 +200,8 @@ like after a step), not writing it down; a different surface notation is bounded
 | `ip.py`, `iplib.py`, `ipsearch.py` | the `./ip` tool |
 | `ctxindex.py`, `ctxpack.py` | declaration index and context ranking (weights fitted on 100 dev tasks only) |
 | `replay.py`, `refcheckx.py`, `trycand.py` | no-AI regression checks: replay logged scripts, check all reference proofs |
-| `sketcheval.py`, `normprobe.py`, `aipm/` | notation experiments (no AI): lemma-list sketches; tool-introduced flat context |
+| `sketcheval.py`, `normprobe.py`, `aipm/` | notation experiments (no AI): lemma-list sketches; tool-introduced flat context; `aipm/AiPM/Flow.lean`: syntax of `use`/`get`/`flat` |
+| `arms/n1`, `flowtrans.py`, `abstats.py` | the notation arm, the translator of reference proofs into it, paired comparison of two runs |
 | `agents.py` | agent back ends: `codex` (default), `agy` (untested) |
 
 ## Reproducing
@@ -138,3 +220,11 @@ like after a step), not writing it down; a different surface notation is bounded
 
 `refcheckx.py <tree>` runs every reference proof through the engine, `replay.py` re-runs the scripts
 logged by earlier agent runs (regression checks without AI).
+
+The notation A/B: copy `aipm/` to `<tree>/AiPM` and build it there, then run both arms at the same time on
+the same ids and compare them pairwise:
+
+       python3 run.py --arm h8 --tree <tree> --out results/ab_h8 --ids ids.txt --jobs 5 &
+       python3 run.py --arm n1 --tree <tree> --out results/ab_n1 --ids ids.txt --jobs 5 &
+       python3 abstats.py results/ab_h8 results/ab_n1            # add --no429 to drop rate-limited tasks
+       IPX_NOENTER=1 IPX_FLOW=1 TRANS=1 python3 refcheckx.py <tree> 16 out.json   # translated reference proofs

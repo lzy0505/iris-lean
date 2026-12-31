@@ -17,7 +17,12 @@ def graph(tree):
 _D = {}
 
 
-def init_state(task, tree, inject, ws=None, daemon=True, **kw):
+def init_state(task, tree, inject, ws=None, daemon=True, flow=False, **kw):
+    # flow notation: the state shown is the one the tool's introduction leaves (a script that does nothing)
+    probe = [["skip"]] if flow else [[""]]
+    popts = dict(repair=False, closers=[]) if flow else dict(repair=False)
+    if flow:
+        kw["flow"] = True
     src = open(f'{tree}/{task["pkg"]}/{task["file"]}', "rb").read()
     prefix = src[:task["decl_start"]].decode()
     prefix, _ = iplib.inject_import(prefix, inject)
@@ -31,11 +36,11 @@ def init_state(task, tree, inject, ws=None, daemon=True, **kw):
             pc, _ = iplib.start_daemon(tree, task, src[:task["decl_start"]].decode(), decl, holes, f"{ws}/.ip/chk",
                                        repair=False, closers=[], preps=[], alts={}, block=False)
             _D[ws + "#chk"] = pc
-        r = iplib.daemon_call(f"{ws}/.ip", [[""]], repair=False) if hdr is not None else None
+        r = iplib.daemon_call(f"{ws}/.ip", probe, **popts) if hdr is not None else None
     else:
         r = None
     if r is None:
-        r = iplib.run_ipx(tree, task, prefix, decl, holes, [[""]], repair=False)
+        r = iplib.run_ipx(tree, task, prefix, decl, holes, probe, flow=flow, **popts)
     try:
         return "\n\n".join(r["results"][0]["open"])
     except Exception:
@@ -59,18 +64,18 @@ def cheatsheet(task, tree, armdir=HERE):
     return c.rstrip("\n")
 
 
-def extra(task, ws, tree, fields, inject=INJECT, armdir=HERE, taskcfg=None):
+def extra(task, ws, tree, fields, inject=INJECT, armdir=HERE, taskcfg=None, flow=False, cheat=None):
     g = graph(tree)
-    inject = inject or iplib.default_inject(tree)
+    inject = inject or iplib.default_inject(tree, flow=flow)
     inj = [m for m in inject if task["module"] not in iplib.reachable(g, m)]
     os.makedirs(f"{ws}/.ip", exist_ok=True)
-    st = init_state(task, tree, inj, ws=ws)
+    st = init_state(task, tree, inj, ws=ws, flow=flow)
     pure = [l for l in st.split("\n\n")[0].split("\n") if not l.startswith("⊢")] if st else []
     os.makedirs(f"{ws}/.ip", exist_ok=True)
     cfg = dict(tree=tree, libdir=LIB, pkg=task["pkg"], file=task["file"], module=task["module"],
                decl_start=task["decl_start"], holes=task["holes"], line=task["line"], decl_end=task["decl_end"],
                allow_sorry_warn=task.get("allow_sorry_warn", False), inject=inj, init_state=st, init_pure=pure,
-               hole_lines=task.get("hole_lines"),
+               hole_lines=task.get("hole_lines"), flow=flow,
                hold=True)
     cfg.update(taskcfg or {})
     json.dump(cfg, open(f"{ws}/.ip/task.json", "w"))
@@ -80,4 +85,4 @@ def extra(task, ws, tree, fields, inject=INJECT, armdir=HERE, taskcfg=None):
     if len(task["holes"]) > 1:
         multi = (f"\nThis declaration has {len(task['holes'])} `by sorry` holes: a candidate gives one script per hole, "
                  "in order, separated by a line `+++`.\n")
-    return dict(state=st, cheatsheet=cheatsheet(task, tree), multi=multi)
+    return dict(state=st, cheatsheet=(cheat or cheatsheet)(task, tree), multi=multi)
