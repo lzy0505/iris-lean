@@ -59,7 +59,8 @@ def one(tid):
             else:
                 err = "?? " + str(r.get("error", ""))[:200]
         out.append(dict(id=tid, cand=c, was=was, call=k, ok=bool(x.get("ok")), err=err, notes=x.get("notes"),
-                        ms=x.get("ms"), ems=x.get("engineMs"), prof=x.get("prof")))
+                        ms=x.get("ms"), ems=x.get("engineMs"), prof=x.get("prof"),
+                        nfails=len(x.get("fails") or []), flines=[f["line"] for f in (x.get("fails") or [])]))
     return out
 
 
@@ -72,6 +73,9 @@ print(f"tasks {len(corpus)} candidates {n}: ok before {sum(x['was'] for x in res
 tasks_ok_before = len(set(x["id"] for x in res if x["was"] and x["call"] == 1))
 tasks_ok_now = len(set(x["id"] for x in res if x["ok"] and x["call"] == 1))
 print(f"tasks solved by a first-call candidate: before {tasks_ok_before}, now {tasks_ok_now} of {len(corpus)}")
+bad = [x for x in res if not x["ok"]]
+print(f"failed candidates {len(bad)}: errors reported per failed candidate {sum(x['nfails'] for x in bad)/max(1,len(bad)):.2f},"
+      f" with 2 or more: {sum(1 for x in bad if x['nfails'] >= 2)}")
 C = collections.Counter()
 for x in res:
     if not x["ok"]:

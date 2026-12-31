@@ -44,6 +44,12 @@ structure Cfg where
   searchHb : Nat := 20000
   /-- wall-clock time (ms) at which automatic repairs stop being attempted for this script -/
   repairDeadline : Nat := 0
+  /-- error recovery: drop a failing step when the rest of the script works without it -/
+  skipRepair : Bool := true
+  /-- error recovery: after a failing `have h : T := proof`, keep checking with `h` assumed -/
+  assumeHave : Bool := true
+  /-- (set while a speculative continuation runs: no nested speculation) -/
+  speculating : Bool := false
 
 structure RunState where
   edits : Array Edit := #[]
@@ -662,6 +668,8 @@ partial def fixArgs (kwLen : Nat) (cur : String) (e : StepErr) (depth : Nat) : E
 def tryRepairs (t : Syntax) (err : StepErr) (isLast : Bool) : EngM Bool := do
   let cfg ← read
   unless cfg.repair do return false
+  -- a speculative continuation only asks whether the rest works as written (cheap)
+  if cfg.speculating then return false
   if (← get).nrepair ≥ cfg.maxRepairs then return false
   if cfg.repairDeadline != 0 && (← IO.monoMsNow) > cfg.repairDeadline then return false
   let (a, b) := stxRange t
@@ -854,6 +862,26 @@ def tryRepairs (t : Syntax) (err : StepErr) (isLast : Bool) : EngM Bool := do
   let _ ← profMark "r4.lastCloser" tph
   return false
 
+/-- For a step `have h : T := proof` (also `obtain pat : T := proof`, `replace`, `haveI`): the text up to and
+including the `:=` that separates statement and proof. `none` when the step states no type. -/
+def typedHaveHead (src : String) : Option String := Id.run do
+  let kw := firstWord src
+  unless ["have", "obtain", "replace", "haveI"].contains kw do return none
+  let cs := src.toList.toArray
+  let mut depth : Nat := 0
+  let mut colon := false
+  let mut i := 0
+  while i < cs.size do
+    let c := cs[i]!
+    if c == '(' || c == '[' || c == '{' || c == '⟨' then depth := depth + 1
+    else if c == ')' || c == ']' || c == '}' || c == '⟩' then depth := depth - 1
+    else if depth == 0 && c == ':' then
+      if i + 1 < cs.size && cs[i+1]! == '=' then
+        return if colon then some (String.ofList (cs.extract 0 (i + 2)).toList) else none
+      colon := true
+    i := i + 1
+  return none
+
 mutual
 partial def runSeq (seq : Syntax) (finish : EngM Bool := pure true) : EngM Bool :=
   runFrom (seqItems seq) 0 finish
@@ -942,7 +970,7 @@ partial def runFrom (items : Array Syntax) (i : Nat) (finish : EngM Bool) : EngM
     let rsPre ← get
     let ok ← runStep t (i + 1 == items.size)
     if !ok then
-      if cfg.repair && i + 1 < items.size then
+      if cfg.repair && i + 1 < items.size && !cfg.speculating then
         let rsFail ← get
         let tsFail ← Tactic.saveState
         let (a, _) := stxRange t
@@ -952,6 +980,31 @@ partial def runFrom (items : Array Syntax) (i : Nat) (finish : EngM Bool) : EngM
           return (← finish)
         tsFail.restore (restoreInfo := false)
         set rsFail
+        let (_, b) := stxRange t
+        let live := cfg.repairDeadline == 0 || (← IO.monoMsNow) ≤ cfg.repairDeadline
+        -- recovery 1: the step is not needed (the rest of the script works without it): drop it
+        if cfg.skipRepair && !cfg.speculating && live && rsFail.fails.size == rsPre.fails.size + 1 then
+          set rsPre
+          let ok2 ← withReader (fun c => { c with speculating := true }) (timed "skipRepair" (runFrom items (i + 1) finish))
+          let rs2 ← get
+          if ok2 && rs2.failed == rsPre.failed && rs2.fails.size == rsPre.fails.size then
+            let (na, _) := stxRange items[i+1]!
+            addEdit a na "" s!"dropped L{lineOf cfg a} `{((sub cfg.script a b).takeWhile (· != '\n')).toString.take 60}` (it fails here and the rest works without it)"
+            return true
+          tsFail.restore (restoreInfo := false)
+          set rsFail
+        -- recovery 2: a `have h : T := proof` whose proof fails: report it, assume `h`, and keep checking,
+        -- so that one round also shows what goes wrong after it
+        if cfg.assumeHave && !cfg.speculating && live && rsFail.fails.size ≤ rsPre.fails.size + 1
+            && rsFail.fails.size < 3 then
+          if let some hd := typedHaveHead (dedent (sub cfg.script a b) (colOf cfg a)) then
+            if ← tryText (hd ++ " sorry") then
+              modify fun st => { st with fails := st.fails.modify (st.fails.size - 1) fun f =>
+                { f with msg := f.msg ++ "\n(checking continued below with this `have` assumed)" } }
+              let _ ← runFrom items (i + 1) finish
+              return false
+            tsFail.restore (restoreInfo := false)
+            set rsFail
       return false
     runFrom items (i + 1) finish
   else finish
@@ -1152,7 +1205,11 @@ def runParsed (h : HoleInfo) (script : String) (seq : Syntax) (pmctx : Parser.Pa
     IO (Bool × String × Array String × Array IpX.Failure × String) := do
   let ctx := { h.ctx with mctx := h.mctx }
   let now ← IO.monoMsNow
+  -- (dropping a failing step when the rest works without it costs more time than it saves: opt-in)
+  let noSkip := (← IO.getEnv "IPX_SKIP").isNone
+  let noAssume := (← IO.getEnv "IPX_NO_ASSUME").isSome
   let cfg : IpX.Cfg := {
+    skipRepair := !noSkip, assumeHave := !noAssume,
     script := script, fileMap := FileMap.ofString script, pmctx := pmctx, closers := rc.closers,
     preps := rc.preps, alts := rc.alts, aliases := rc.aliases, nameIndex := rc.nameIndex,
     tokIndex := rc.tokIndex,

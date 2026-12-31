@@ -1,0 +1,9 @@
+name = "aipm"
+defaultTargets = ["AiPM"]
+
+[[require]]
+name = "bubble"
+path = "../Bubble"
+
+[[lean_lib]]
+name = "AiPM"

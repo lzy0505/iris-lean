@@ -11,8 +11,9 @@ def lean_path(tree):
           f"{tree}/Iris/.lake/packages/batteries/.lake/build/lib/lean",
           f"{tree}/IrisITree/.lake/build/lib/lean",
           f"{tree}/IrisITree/.lake/packages/Coinductive/.lake/build/lib/lean"]
-    if os.path.isdir(f"{tree}/Bubble/.lake/build/lib/lean"):
-        ps.append(f"{tree}/Bubble/.lake/build/lib/lean")
+    for extra in ("Bubble", "AiPM"):
+        if os.path.isdir(f"{tree}/{extra}/.lake/build/lib/lean"):
+            ps.append(f"{tree}/{extra}/.lake/build/lib/lean")
     return ":".join(ps)
 
 
@@ -172,12 +173,14 @@ SEARCH_HB = int(os.environ.get("IPX_SEARCH_HB", "4000"))
 
 def default_inject(tree):
     return ["Bubble"] if os.path.isdir(f"{tree}/Bubble/.lake/build/lib/lean") else []
-PREPS = ["imodintro", "iintro *"]
+PREPS = ["imodintro", "iintro *"] + [p for p in os.environ.get("IPX_PREPS_EXTRA", "").split(";") if p]
 ALTS = {
     "iexact": ["iapply{rest}", "iframe{rest}", "iassumption"],
     "imod": ["icases{rest}"],
     "done": ["itrivial", "iframe"],
 }
+if os.environ.get("IPX_WP_ALTS"):
+    ALTS["iapply"] = ["wp_apply{rest}"]
 
 
 def run_ipx(tree, task, prefix, decl, holes, candidates, repair=True, aliases=None, timeout=300,

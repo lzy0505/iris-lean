@@ -262,8 +262,8 @@ def snapshot(out):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--arm", required=True)
-    ap.add_argument("--agent", default=os.environ.get("AIBENCH_AGENT", "agy"), choices=sorted(agents.AGENTS),
-                    help="coding agent CLI that does the proofs (default: agy)")
+    ap.add_argument("--agent", default=os.environ.get("AIBENCH_AGENT", "codex"), choices=sorted(agents.AGENTS),
+                    help="coding agent CLI that does the proofs (default: codex; agy back end is untested)")
     ap.add_argument("--tree", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--work", default=None, help="scratch directory for workspaces (default: <out>/../../work)")

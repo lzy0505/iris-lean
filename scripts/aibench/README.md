@@ -87,17 +87,40 @@ Seven tasks (`IrisITree/Effects/*`) have reference proofs that the checker rejec
 (`simp only [h]` of a handler whose proof fields are `sorry` makes Lean report `sorry`); both arms have to
 find another proof for them.
 
+## Would a new script notation help? (measurements, codex runs of `arms/h7`)
+
+Where a task's cost goes: output tokens are 19 % of the cost and 51 % of the wall time; script text is
+about 40 % of the output tokens. 34 % of the tasks (4 or more model calls) carry 72 % of the wall time; they
+are long proofs in which on average 7.5 *different* steps fail one after the other (the same step fails
+twice in a row in only 14 % of the cases).
+
+| question | measurement | result |
+|---|---|---|
+| shorter keywords | exact output-token counts of 60 winning scripts, variants | 1-character keywords: -6 % script tokens (about 1 % wall). `iintro`/`iapply` cost 2 tokens, `imodintro` 3, plain English words 1 |
+| no bookkeeping lines (intro, destruct, frame, modality) | same | -25 % script tokens at most (about 5 % wall, 2 % cost); `$$` resource lists: 8 %; non-ASCII symbols: 7 % |
+| context introduced and named by the tool (`aipm/`: `inorm?`, Bubble's normaliser) | first scripts | the leading intro lines are 5 % of the script; 19 of 516 first failures are in them |
+| decisions-only scripts ("name the lemmas, search does the rest") | `sketcheval.py`: `ibubble` given the lemmas the reference proof names | solves 58 of 863 tasks (6.7 %); without lemmas 17 |
+| what fails | 1827 failed checks classified | content, not form: lemma conclusion does not match the goal, premise/argument has another form, definition not unfolded, modality/mask mismatch; syntax 2 %; pattern nesting hardly ever |
+| faster tactics | `refcheckx.py` with per-tactic timing | a reference proof elaborates in 94 ms (9.4 ms per tactic): 0.4 % of a task |
+| drop a failing step when the rest works (`IPX_SKIP=1`) | `replay.py` on all 2685 logged scripts | 18 more accepted (1 % of the failed ones), +0.1 s engine time per check: off by default |
+| keep checking after a failing `have h : T := …` (on) | same | a second error is reported for 5 % (validation set: 11 %) of the failed checks, +0.03 s per check |
+
+Conclusion: with this model the remaining cost is deciding what to do (which lemma, what the state looks
+like after a step), not writing it down; a different surface notation is bounded by a few percent.
+
 ## Layout
 
 | file | purpose |
 |---|---|
 | `mkbench.py`, `Extract.lean` | build the sorried tree and `tasks.json` |
 | `run.py`, `posthoc.py`, `stats.py` | run an arm with codex, verify, summarise |
-| `arms/` | prompts and hooks (`base`, intermediate designs `h1`-`h6`, final `h7`) |
+| `arms/` | prompts and hooks (`base`, intermediate designs `h1`-`h6`, measured final `h7`; `h8` = `h7` + multi-error wording) |
 | `ipx/` | the stepwise engine (Lean) |
 | `ip.py`, `iplib.py`, `ipsearch.py` | the `./ip` tool |
 | `ctxindex.py`, `ctxpack.py` | declaration index and context ranking (weights fitted on 100 dev tasks only) |
 | `replay.py`, `refcheckx.py`, `trycand.py` | no-AI regression checks: replay logged scripts, check all reference proofs |
+| `sketcheval.py`, `normprobe.py`, `aipm/` | notation experiments (no AI): lemma-list sketches; tool-introduced flat context |
+| `agents.py` | agent back ends: `codex` (default), `agy` (untested) |
 
 ## Reproducing
 
