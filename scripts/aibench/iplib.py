@@ -173,6 +173,8 @@ SEARCH_HB = int(os.environ.get("IPX_SEARCH_HB", "4000"))
 
 # flow notation (`use`/`get` steps, tool-kept flat context): default for callers that do not say
 FLOW = bool(os.environ.get("IPX_FLOW"))
+# hints on a failing apply step: "s" = lemmas whose conclusion fits the goal, "e" = where lemma and goal differ
+HINTS = os.environ.get("IPX_HINTS", "")
 
 
 def default_inject(tree, flow=None):
@@ -191,14 +193,15 @@ if os.environ.get("IPX_WP_ALTS"):
 
 
 def run_ipx(tree, task, prefix, decl, holes, candidates, repair=True, aliases=None, timeout=300,
-            closers=None, preps=None, alts=None, max_repairs=8, flow=None):
+            closers=None, preps=None, alts=None, max_repairs=8, flow=None, hints=None):
     """candidates: list of lists of scripts (one per hole). holes: byte ranges relative to decl."""
     flow = FLOW if flow is None else flow
     req = dict(file=task["file"], module=task["module"], prefix=prefix, decl=decl, holes=holes,
                candidates=candidates, repair=repair, closers=default_closers(tree) if closers is None else closers,
                preps=PREPS if preps is None else preps, alts=ALTS if alts is None else alts,
                aliases=aliases or {}, maxRepairs=max_repairs,
-               allowSorry=bool(task.get("allow_sorry_warn")), searchHb=SEARCH_HB, flow=bool(flow))
+               allowSorry=bool(task.get("allow_sorry_warn")), searchHb=SEARCH_HB, flow=bool(flow),
+               hints=HINTS if hints is None else hints)
     with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
         json.dump(req, f)
         rf = f.name
@@ -232,7 +235,7 @@ def _pdeathsig():
 
 
 def start_daemon(tree, task, prefix, decl, holes, d, repair=True, closers=None, preps=None, alts=None,
-                 aliases=None, max_repairs=8, wait=120, block=True, flow=None):
+                 aliases=None, max_repairs=8, wait=120, block=True, flow=None, hints=None):
     """Start an ipx daemon serving requests for this task via the fifo d/req.fifo; returns (Popen, header)."""
     os.makedirs(d, exist_ok=True)
     fifo = f"{d}/req.fifo"
@@ -242,7 +245,7 @@ def start_daemon(tree, task, prefix, decl, holes, d, repair=True, closers=None, 
                repair=repair, closers=default_closers(tree) if closers is None else closers,
                preps=PREPS if preps is None else preps, alts=ALTS if alts is None else alts,
                aliases=aliases or {}, maxRepairs=max_repairs, allowSorry=bool(task.get("allow_sorry_warn")), searchHb=SEARCH_HB,
-               serve=d, flow=bool(FLOW if flow is None else flow))
+               serve=d, flow=bool(FLOW if flow is None else flow), hints=HINTS if hints is None else hints)
     json.dump(req, open(f"{d}/daemon_req.json", "w"))
     env = dict(os.environ, LEAN_PATH=lean_path(tree))
     p = subprocess.Popen([IPX, f"{d}/daemon_req.json"], cwd=f'{tree}/{task["pkg"]}', env=env,

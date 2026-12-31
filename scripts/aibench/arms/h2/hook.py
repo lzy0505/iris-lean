@@ -64,18 +64,18 @@ def cheatsheet(task, tree, armdir=HERE):
     return c.rstrip("\n")
 
 
-def extra(task, ws, tree, fields, inject=INJECT, armdir=HERE, taskcfg=None, flow=False, cheat=None):
+def extra(task, ws, tree, fields, inject=INJECT, armdir=HERE, taskcfg=None, flow=False, cheat=None, hints=""):
     g = graph(tree)
     inject = inject or iplib.default_inject(tree, flow=flow)
     inj = [m for m in inject if task["module"] not in iplib.reachable(g, m)]
     os.makedirs(f"{ws}/.ip", exist_ok=True)
-    st = init_state(task, tree, inj, ws=ws, flow=flow)
+    st = init_state(task, tree, inj, ws=ws, flow=flow, **({"hints": hints} if hints else {}))
     pure = [l for l in st.split("\n\n")[0].split("\n") if not l.startswith("⊢")] if st else []
     os.makedirs(f"{ws}/.ip", exist_ok=True)
     cfg = dict(tree=tree, libdir=LIB, pkg=task["pkg"], file=task["file"], module=task["module"],
                decl_start=task["decl_start"], holes=task["holes"], line=task["line"], decl_end=task["decl_end"],
                allow_sorry_warn=task.get("allow_sorry_warn", False), inject=inj, init_state=st, init_pure=pure,
-               hole_lines=task.get("hole_lines"), flow=flow,
+               hole_lines=task.get("hole_lines"), flow=flow, hints=hints,
                hold=True)
     cfg.update(taskcfg or {})
     json.dump(cfg, open(f"{ws}/.ip/task.json", "w"))

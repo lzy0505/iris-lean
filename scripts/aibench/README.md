@@ -189,19 +189,98 @@ acceptance. The model writes proof-mode patterns reliably; taking them away remo
 the state after each step less predictable for it. `n1` stays in the repository as a measured negative
 result; `h8` remains the proof mode to use.
 
+## Hints for a failing apply step (arm `h9`): lemma suggestions and mismatch explanations, A/B-tested
+
+Two additions to the failure report of the current mode (`h8`), both in `ipx/IpX.lean` and switched on by
+the request field `hints` (`"s"`, `"e"`; env `IPX_HINTS` for the no-AI tools). Nothing in them knows
+particular lemmas or connectives beyond entailment, wand, ∀ and the list of modalities.
+
+* **Lemmas that apply to the goal** (`s`). When `iapply`/`iexact`/`wp_apply T` fails because `T` does not
+  fit the goal or does not exist, the report lists up to four library lemmas that do apply at that line.
+  A discrimination tree of the conclusions of all project lemmas usable at the task (built on first use,
+  about 4000 entries) gives the candidates; a candidate is shown when `iapply` really accepts it and it
+  covers at least half of the goal's project-specific symbols. Also listed: lemmas after which the failing
+  step itself applies (`[after iapply wpi_bind this step applies]`), lemmas that conclude the goal under a
+  modality (`⊢ |==> steps_lb 0` for the goal `steps_lb 0`), and, on program goals, lemmas about a subterm
+  that `wp_apply` accepts.
+* **Where lemma and goal differ** (`e`). The conclusion of `T` is compared with the goal, and each premise
+  with the hypothesis given for it, the way the proof mode's instances do (no unfolding); the report names
+  the first subterm that differs and the connectives around it. Special cases: the two are equal by
+  definition (the report names the definition; when unfolding it alone makes the step work, the tool
+  inserts `iunfold d` / `iunfold d at H` itself), a leading modality on one side only, a hypothesis that
+  fits another premise, one hypothesis given for a `∗` premise.
+
+Example: `ihave #Hlb := lb_own_get γ (DFrac.own 1) n $$ Hauth` fails with an `IntoWand` error; the report
+adds "`Hauth` does not fit premise 1 …: the premise has `γ ↪●MN n`, `Hauth` has `iOwn γ (●MN n)` — these are
+equal by definition, but the proof mode does not unfold definitions when it matches (`iunfold
+Iris.MonoNat.auth_own` …)".
+
+### Without AI (`hinteval.py`: failed checks logged by three dev runs of `h8`, replayed)
+
+| | |
+|---|---|
+| failed checks replayed | 652 |
+| first error on an apply-like step | 244 (37 %) |
+| with an explanation | 52 (8 %) |
+| with lemma suggestions | 13 (2 %); in 6 a suggested lemma is one the winning script went on to use |
+| accepted now (definition unfolded by the tool) | 7 (1 %) |
+| engine time per check | 960 ms → 985 ms |
+
+Suggesting lemmas at every failing step, not only apply steps (`hints` with `a`), was measured on 420 failed
+checks and left off: suggestions for 47, a lemma the winning script later used in 6, +190 ms per check.
+
+Why the reach is small: of the 383 lemmas that winning scripts contain and first scripts did not, 30 % are
+applied to a proof-mode goal; 35 % are used in Lean-level steps, 14 % in rewrites, 14 % forward on
+hypotheses. And the failing line is where the script stops, which is usually not the line where the
+missing lemma is needed.
+
+### With AI
+
+Paired codex runs of `h8` and `h9` at the same time on the same tasks, per task solved by both (`abstats.py`):
+
+| run | arm | solved | wall s | cost units | failed checks | model calls | first script accepted |
+|---|---|---|---|---|---|---|---|
+| dev (100 pairs; before the automatic unfold) | `h8` | 100/100 | 30.0 | 27.4k | 2.32 | 4.26 | 33 % |
+| | `h9` | 100/100 | 30.7 | 26.3k | 2.23 | 4.08 | 38 % |
+| **held-out (299 pairs)** | `h8` | 300/300 | 31.3 | 25.7k | 2.05 | 3.73 | 42 % |
+| | `h9` | 300/300 | 32.8 | 27.2k | 2.18 | 3.96 | 43 % |
+
+Held-out differences `h9` − `h8` with 95 % bootstrap intervals: wall +1.5 s [−0.9, +4.0], cost +1.5k
+[−0.5k, +3.8k], failed checks +0.13 [−0.10, +0.36], model calls +0.23 [−0.07, +0.56]; none is
+distinguishable from zero, and the dev run points the other way on cost. The held-out tasks are the 300 of
+the notation A/B, used for no tuning; one pair is left out for an infrastructure failure.
+
+Why there is no gain:
+
+* The hints are rare. On held-out a hint appears in 42 of 652 failed checks (6 %; 38 explanations, 7 with
+  suggestions), in 33 of 300 tasks; the tool unfolded a definition by itself in 4 checks.
+* The model repairs this class of error alone. In the control dev runs, a failure on which a hint would
+  have been shown is gone at the next check in 46 of 47 cases; with the hint shown, in 24 of 32. The
+  hinted failures that stay are the ones where the model keeps the same lemma and tries to make it fit.
+* Tool time is the one difference that is distinguishable from zero: +0.8 s per task [+0.2, +1.6] on
+  held-out (2.1 s → 2.8 s). The replay puts the hint computation itself at +25 ms per failed check, so
+  most of this is not explained by it (more failed checks account for about 0.15 s; the rest was not
+  traced).
+
+Conclusion: lemma suggestions and mismatch explanations at the failing step do not move the benchmark;
+`h9` is kept as a measured result and `h8` stays the default. What limits the suggestions is not the
+matching (a suggested lemma was one the proof later used in about half of the cases where suggestions
+appeared in the replay) but how seldom the failing line is the place where a lemma is missing.
+
 ## Layout
 
 | file | purpose |
 |---|---|
 | `mkbench.py`, `Extract.lean` | build the sorried tree and `tasks.json` |
 | `run.py`, `posthoc.py`, `stats.py` | run an arm with codex, verify, summarise |
-| `arms/` | prompts and hooks (`base`, intermediate designs `h1`-`h6`, measured final `h7`; `h8` = `h7` + multi-error wording) |
+| `arms/` | prompts and hooks (`base`, intermediate designs `h1`-`h6`, measured final `h7`; `h8` = `h7` + multi-error wording; `h9`, `n1`: see above) |
 | `ipx/` | the stepwise engine (Lean) |
 | `ip.py`, `iplib.py`, `ipsearch.py` | the `./ip` tool |
 | `ctxindex.py`, `ctxpack.py` | declaration index and context ranking (weights fitted on 100 dev tasks only) |
 | `replay.py`, `refcheckx.py`, `trycand.py` | no-AI regression checks: replay logged scripts, check all reference proofs |
 | `sketcheval.py`, `normprobe.py`, `aipm/` | notation experiments (no AI): lemma-list sketches; tool-introduced flat context; `aipm/AiPM/Flow.lean`: syntax of `use`/`get`/`flat` |
 | `arms/n1`, `flowtrans.py`, `abstats.py` | the notation arm, the translator of reference proofs into it, paired comparison of two runs |
+| `arms/h9`, `hinteval.py` | `h8` + hints for failing apply steps; no-AI replay of logged failures with the hints on |
 | `agents.py` | agent back ends: `codex` (default), `agy` (untested) |
 
 ## Reproducing
@@ -228,3 +307,6 @@ the same ids and compare them pairwise:
        python3 run.py --arm n1 --tree <tree> --out results/ab_n1 --ids ids.txt --jobs 5 &
        python3 abstats.py results/ab_h8 results/ab_n1            # add --no429 to drop rate-limited tasks
        IPX_NOENTER=1 IPX_FLOW=1 TRANS=1 python3 refcheckx.py <tree> 16 out.json   # translated reference proofs
+
+The hints A/B is the same with `--arm h9` in place of `n1`; `python3 hinteval.py <tree> results/ab_h8`
+replays the failed checks of a run with the hints on (no AI).

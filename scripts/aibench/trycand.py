@@ -16,6 +16,7 @@ for x in r.get('results', []):
     print('OK' if x.get('ok') else 'FAIL', x.get('notes'))
     for f in x.get('fails', []):
         print('  ERR L%d `%s`: %s' % (f['line'], f['src'][:100], f['msg'][:400]))
+        if f.get('hint'): print('  HINT:', f['hint'].replace('\n', '\n    '))
         if f.get('lemmas'): print('  lemmas:', f['lemmas'].replace('\n', '\n    '))
         print('  state:', f['state'][-500:].replace('\n', '\n    '))
     for o in x.get('open', []):

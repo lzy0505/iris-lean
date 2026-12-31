@@ -26,6 +26,8 @@ structure Failure where
   msg : String
   state : String
   lemmas : String := ""
+  /-- explanation of a mismatch and lemmas that fit the goal -/
+  hint : String := ""
   deriving Inhabited
 
 structure Cfg where
@@ -55,6 +57,12 @@ structure Cfg where
   flow : Bool := false
   /-- (validation) flow steps without the automatic introduction at the start of scripts and blocks -/
   noEnter : Bool := false
+  /-- on a failing apply step: list library lemmas whose conclusion matches the goal -/
+  suggest : Bool := false
+  /-- on a failing apply step: say where the lemma and the goal / a premise and its hypothesis differ -/
+  explain : Bool := false
+  /-- list lemmas that apply to the goal at every failing step (not only apply steps) -/
+  suggestAll : Bool := false
 
 structure RunState where
   edits : Array Edit := #[]
@@ -472,8 +480,8 @@ def addEdit (a b : Nat) (text : String) (note : String) : EngM Unit :=
 def addEditQ (a b : Nat) (text : String) : EngM Unit :=
   modify fun s => { s with edits := s.edits.push ⟨a, b, text⟩ }
 
-def addFail (line : Nat) (src msg state : String) (lemmas : String := "") : EngM Unit :=
-  modify fun s => { s with fails := s.fails.push ⟨line, src, msg, state, lemmas⟩, failed := true }
+def addFail (line : Nat) (src msg state : String) (lemmas : String := "") (hint : String := "") : EngM Unit :=
+  modify fun s => { s with fails := s.fails.push ⟨line, src, msg, state, lemmas, hint⟩, failed := true }
 
 /-- Signatures of the global lemmas named in a failing step (what one would look up next). -/
 def usedLemmaSigs (src : String) : EngM String := do
@@ -1589,6 +1597,557 @@ def runFlat (t : Syntax) : EngM Bool := do
   addEditQ a b (reindent text col)
   return true
 
+/-! ## Hints for a failing apply step
+
+* `suggest`: the library lemmas whose conclusion matches the current goal (found in a discrimination tree
+  of all lemma conclusions, confirmed by running `iapply`), and among them those after which the failing
+  step applies;
+* `explain`: where the conclusion of the lemma and the goal, or a premise and the hypothesis given for it,
+  first differ.
+
+Nothing here knows particular lemmas or connectives beyond entailment, wand, ∀ and the list of modalities. -/
+
+def cEntails : Name := `Iris.BI.BIBase.Entails
+def cEmpValid : Name := `Iris.BI.BIBase.EmpValid
+def cBiEntails : Name := `Iris.BI.BIBase.BiEntails
+def cWand : Name := `Iris.BI.BIBase.wand
+def cForall : Name := `Iris.BI.BIBase.forall
+def cEntails' : Name := `Iris.ProofMode.Entails'
+def cIrisHyp : Name := `Iris.ProofMode.IrisHyp
+
+def modalityName? (e : Expr) : Option String :=
+  match e.getAppFn with
+  | .const n _ =>
+    let last := (n.components.getLast?.map toString).getD ""
+    if (`Iris).isPrefixOf n && e.getAppNumArgs ≥ 3 &&
+        ["later", "laterN", "fupd", "bupd", "persistently", "intuitionistically", "except0", "plainly",
+         "affinely", "absorbingly"].contains last then some last else none
+  | _ => none
+
+structure LemEntry where
+  name : Name
+  /-- "", ".mp" or ".mpr" -/
+  proj : String
+  /-- number of concrete symbols in the conclusion pattern -/
+  spec : Nat
+  /-- the project-specific constants in the conclusion (not connectives, modalities, types, instances) -/
+  consts : Array Name := #[]
+  /-- the modalities in front of the conclusion that were left out of the pattern ("" = none) -/
+  mods : String := ""
+  deriving BEq, Inhabited
+
+structure HintIndex where
+  tree : DiscrTree LemEntry := {}
+  /-- by the head constant of the conclusion -/
+  byRoot : Std.HashMap Name (Array LemEntry) := {}
+
+initialize hintIndex : IO.Ref (Option HintIndex) ← IO.mkRef none
+
+/-- The conclusions a BI proposition offers to `iapply`: after each `P -∗ ·` / `∀ x, ·` stripped, with the
+premises stripped so far (∀s become metavariables). The last entry is the innermost conclusion. -/
+partial def stripStages (q : Expr) (prem : Array Expr) (acc : Array (Expr × Array Expr) := #[]) (fuel : Nat := 24)
+    (unfold : Bool := false) : MetaM (Array (Expr × Array Expr)) := do
+  let q := (← instantiateMVars q).consumeMData
+  let acc := acc.push (q, prem)
+  if fuel == 0 then return acc
+  if q.isAppOf cWand && q.getAppNumArgs == 4 then
+    return ← stripStages q.appArg! (prem.push q.appFn!.appArg!) acc (fuel - 1) unfold
+  if q.isAppOf cForall && q.getAppNumArgs == 4 then
+    let x ← mkFreshExprMVar q.appFn!.appArg!
+    return ← stripStages (q.appArg!.beta #[x]) prem (acc.pop) (fuel - 1) unfold
+  -- a definition that stands for a wand or ∀ (a triple, an atomic specification)
+  if unfold then
+    if let some q' ← (try unfoldDefinition? q catch _ => pure none) then
+      let q' := (← whnfCore q').consumeMData
+      if (q'.isAppOf cWand || q'.isAppOf cForall) && q'.getAppNumArgs == 4 then
+        return ← stripStages q' prem acc (fuel - 1) unfold
+  return acc
+
+/-- The entailments a lemma statement provides: (projection, left side, right side). -/
+def entailParts (body : Expr) : Array (String × Option Expr × Expr) :=
+  let b := body.consumeMData
+  let args := b.getAppArgs
+  if b.isAppOf cEntails && args.size == 4 then #[("", some args[2]!, args[3]!)]
+  else if b.isAppOf cEmpValid && args.size == 3 then #[("", none, args[2]!)]
+  else if b.isAppOf cBiEntails && args.size == 4 then
+    #[(".mp", some args[2]!, args[3]!), (".mpr", some args[3]!, args[2]!)]
+  else #[]
+
+def specOf (keys : Array DiscrTree.Key) : Nat :=
+  keys.foldl (fun n k => match k with | .star => n | .other => n | _ => n + 1) 0
+
+/-- the project-specific constants of a proposition: not connectives, modalities, types or instances -/
+def domainConsts (env : Environment) (isProj : Name → Bool) (e : Expr) : Array Name :=
+  e.getUsedConstants.filter fun c =>
+    isProj c && !(`Iris.BI.BIBase).isPrefixOf c && !(`Iris.BUpd).isPrefixOf c && !(`Iris.FUpd).isPrefixOf c &&
+    !c.isInternalDetail &&
+    match env.find? c with
+    | some ci => !ci.type.getForallBody.isSort && !(isInstanceCore env c)
+    | none => false
+
+def projPred (env : Environment) : Name → Bool :=
+  let mods := env.header.moduleNames
+  fun c => match env.getModuleIdxFor? c with
+    | some i => let m := mods[i.toNat]!; (`Iris).isPrefixOf m || (`IrisITree).isPrefixOf m
+    | none => true
+
+/-- Discrimination tree of the conclusions of all project lemmas usable here. -/
+def buildHintIndex : MetaM HintIndex := do
+  let env ← getEnv
+  let mods := env.header.moduleNames
+  let isProj := projPred env
+  -- (imported theorems of a `module` file are axioms here; the statement decides)
+  let isEnt (ty : Expr) : Bool :=
+    match ty.getForallBody.getAppFn.constName? with
+    | some h => h == cEntails || h == cEmpValid || h == cBiEntails
+    | none => false
+  let cands : Array (Name × Expr) := env.constants.fold (init := #[]) fun acc c ci =>
+    match ci with
+    | .ctorInfo _ | .recInfo _ | .inductInfo _ | .quotInfo _ => acc
+    | _ => if isEnt ci.type && !c.isInternalDetail && isProj c && !(`Iris.ProofMode).isPrefixOf c then
+        acc.push (c, ci.type) else acc
+  let mut tree : DiscrTree LemEntry := {}
+  let mut byRoot : Std.HashMap Name (Array LemEntry) := {}
+  let mut n := 0
+  for (c, ty) in cands do
+    let sv ← Meta.saveState
+    let entries ← (do
+        let (_, _, body) ← forallMetaTelescope ty
+        let mut out : Array (Array DiscrTree.Key × LemEntry) := #[]
+        for (proj, _, rhs) in entailParts body do
+          let stages ← stripStages rhs #[]
+          let concl ← instantiateMVars stages.back!.1
+          let keys ← DiscrTree.mkPath concl
+          match keys[0]? with
+          | some .star | some .other | none => pure ()
+          | _ => out := out.push (keys, { name := c, proj, spec := specOf keys, consts := domainConsts env isProj concl })
+          -- the conclusion below its leading modalities (`|==> P`: a way to get `P` where the goal allows)
+          let mut core := concl
+          let mut ms : List String := []
+          for _ in [0:4] do
+            match modalityName? core with
+            | some m => ms := ms ++ [m]; core := (← instantiateMVars core.appArg!).consumeMData
+            | none => break
+          if !ms.isEmpty then
+            let keys ← DiscrTree.mkPath core
+            match keys[0]? with
+            | some .star | some .other | none => pure ()
+            | _ =>
+              let ent : LemEntry := { name := c, proj := proj, spec := specOf keys, consts := domainConsts env isProj core, mods := ", ".intercalate ms }
+              out := out.push (keys, ent)
+        pure out) <|> pure #[]
+    sv.restore
+    for (keys, e) in entries do
+      tree := tree.insertKeyValue keys e
+      match keys[0]? with
+      | some (DiscrTree.Key.const r _) => if e.mods.isEmpty then byRoot := byRoot.insert r ((byRoot.getD r #[]).push e)
+      | _ => pure ()
+      n := n + 1
+  if let some f ← IO.getEnv "IPX_HINTDBG" then
+    let h ← IO.FS.Handle.mk f .append
+    h.putStrLn s!"[index] {cands.size} project theorems, {n} entries, modules {mods.size}"
+  return { tree, byRoot }
+
+def getHintIndex : EngM HintIndex := do
+  if let some t ← hintIndex.get then return t
+  let t ← timed "hint.index" (do
+    let t ← (buildHintIndex : MetaM HintIndex)
+    pure t)
+  hintIndex.set (some t)
+  return t
+
+/-- the conclusion of the main goal (proof mode or plain entailment) -/
+def goalConcl? : EngM (Option (MVarId × Expr)) := do
+  let some g := (← Tactic.getUnsolvedGoals).head? | return none
+  let t := (← instantiateMVars (← g.getType)).consumeMData
+  let args := t.getAppArgs
+  if t.isAppOf cEntails' && args.size == 4 then return some (g, args[3]!.consumeMData)
+  if t.isAppOf cEntails && args.size == 4 then return some (g, args[3]!.consumeMData)
+  if t.isAppOf cEmpValid && args.size == 3 then return some (g, args[2]!.consumeMData)
+  return none
+
+/-- names and propositions of the hypotheses in a proof-mode context -/
+partial def hypTypesOf (e : Expr) (acc : Array (String × Expr)) : Array (String × Expr) :=
+  match e with
+  | .mdata d b =>
+    match d.find `name with
+    | some (.ofName n) =>
+      let b := b.consumeMData
+      acc.push (n.toString, if b.isAppOf cIrisHyp then b.appArg! else b)
+    | _ => hypTypesOf b acc
+  | .app f a => hypTypesOf a (hypTypesOf f acc)
+  | _ => acc
+
+def ppShort (e : Expr) (w : Nat := 160) : MetaM String := do
+  let s := collapseWs ((← ppExpr (← instantiateMVars e)).pretty 200)
+  return if s.length > w then (s.take w).toString ++ "…" else s
+
+/-- `name (explicit binders) : statement` -/
+def lemSig (c : Name) (maxLen : Nat := 280) : EngM String := do
+  let some ci := (← getEnv).find? c | return c.toString
+  let nm ← try (do
+      let f ← PrettyPrinter.ppSignature c
+      let w := (((f.fmt.pretty 400).splitOn " ")[0]!.splitOn ".{")[0]!
+      pure w) catch _ => pure c.toString
+  let sig ← try (forallTelescope ci.type fun xs b => do
+      let mut bs : Array String := #[]
+      for x in xs do
+        let d ← x.fvarId!.getDecl
+        if d.binderInfo.isExplicit then bs := bs.push s!" ({d.userName} : {← ppShort d.type 70})"
+      return "".intercalate bs.toList ++ " : " ++ (← ppShort b 240)) catch _ => pure ""
+  let sig := nm ++ sig
+  return if sig.length > maxLen then (sig.take maxLen).toString ++ "…" else sig
+
+structure Sugg where
+  e : LemEntry
+  /-- the tactic that accepts it ("" = not applicable as it stands) -/
+  tac : String
+  /-- the failing step applies after it -/
+  bridge : Bool := false
+
+/-- Library lemmas that apply to the main goal, most specific first. Candidates: the lemmas whose conclusion
+matches the goal and covers at least half of its specific symbols (or after which the step `thenStep`
+applies); the lemmas that conclude the goal under a modality; and, where the goal's tactic language applies
+lemmas inside an evaluation context (`wp_apply`), the lemmas with the goal's head symbol all of whose
+specific constants occur in the goal. -/
+def matchingLemmas (thenStep : Option String) (skip : String → Bool) (maxTry : Nat := 40) (maxOut : Nat := 4)
+    (budgetMs : Nat := 700) : EngM (Array Sugg) := do
+  let some (g, concl) ← goalConcl? | return #[]
+  let idx ← getHintIndex
+  let env ← getEnv
+  let gconsts := domainConsts env (projPred env) concl
+  let cover (e : LemEntry) : Bool := 2 * e.consts.size ≥ gconsts.size
+  let cands ← g.withContext (idx.tree.getMatch concl)
+  -- (aliases of the same lemma: the plain name first)
+  let rank (e : LemEntry) : Nat :=
+    1000 * e.consts.size + 10 * e.spec + (if (`Rocq).isPrefixOf e.name then 0 else 1)
+  let cands := (cands.filter (!·.consts.isEmpty)).qsort fun a b => rank a > rank b
+  if let some f ← IO.getEnv "IPX_HINTDBG" then
+    let h ← IO.FS.Handle.mk f .append
+    h.putStrLn s!"[hint] goal {(← g.withContext (ppExpr concl)).pretty 200}: {cands.size} candidates, goal consts {gconsts}; top: {cands.toList.take 8 |>.map (fun e => s!"{e.name}{e.proj}/{e.consts.size}/{e.spec}/{e.mods}")}"
+  let t0 ← IO.monoMsNow
+  let mut out : Array Sugg := #[]
+  let mut seen : Std.HashSet Name := {}
+  let mut seenTy : Std.HashSet UInt64 := {}
+  let mut tried := 0
+  let tryOne (tac : String) (e : LemEntry) : EngM (Option Sugg) := do
+    let sv ← Tactic.saveState
+    let r ← if ← tryText s!"{tac} {e.name}{e.proj}" 1500 then
+        let bridge ← match thenStep with
+          | some st => tryText st 3000
+          | none => pure false
+        pure (some { e, tac, bridge : Sugg })
+      else pure none
+    sv.restore (restoreInfo := false)
+    return r
+  for e in cands do
+    if tried ≥ maxTry || out.size ≥ maxOut + 4 || (← IO.monoMsNow) > t0 + budgetMs then break
+    if seen.contains e.name || skip e.name.toString then continue
+    seen := seen.insert e.name
+    let th := match env.find? e.name with | some ci => hash ci.type | none => 0
+    if seenTy.contains th then continue
+    seenTy := seenTy.insert th
+    if !e.mods.isEmpty then
+      -- gives the goal under a modality: usable where the goal can absorb that modality
+      if cover e then
+        let sv ← Tactic.saveState
+        let ok ← tryText s!"imod {e.name}{e.proj} with _hint_h\niexact _hint_h" 1500
+        sv.restore (restoreInfo := false)
+        out := out.push { e, tac := if ok then "imod" else "" }
+      continue
+    tried := tried + 1
+    if let some r ← tryOne "iapply" e then
+      if r.bridge || cover e then out := out.push r
+  -- lemmas about a subterm of the goal (a program step inside an evaluation context)
+  let cfg ← read
+  if out.size < maxOut && (parseSeq cfg.pmctx "wp_apply x").toOption.isSome then
+    if let .const root _ := concl.getAppFn then
+      let gc : Std.HashSet Name := Std.HashSet.ofArray concl.getUsedConstants
+      let sub := ((idx.byRoot.getD root #[]).filter fun e =>
+        e.proj.isEmpty && e.consts.size ≥ 2 && e.consts.all gc.contains).qsort fun a b => rank a > rank b
+      for e in sub do
+        if tried ≥ maxTry || out.size ≥ maxOut + 4 || (← IO.monoMsNow) > t0 + budgetMs then break
+        if seen.contains e.name || skip e.name.toString then continue
+        seen := seen.insert e.name
+        let th := match env.find? e.name with | some ci => hash ci.type | none => 0
+        if seenTy.contains th then continue
+        seenTy := seenTy.insert th
+        tried := tried + 1
+        if let some r ← tryOne "wp_apply" e then out := out.push { r with bridge := false }
+  -- lemmas after which the step applies first
+  let sorted := (out.filter (·.bridge)) ++ (out.filter (!·.bridge))
+  return sorted.extract 0 maxOut
+
+def suggText (found : Array Sugg) : EngM String := do
+  if found.isEmpty then return ""
+  let mut ls : Array String := #[]
+  for sg in found do
+    let e := sg.e
+    let nm := s!"{e.name}{e.proj}"
+    let how :=
+      if !e.mods.isEmpty then
+        (if sg.tac == "imod" then s!"  [`imod {nm} with H` gives the goal as `H`]"
+         else s!"  [concludes the goal under a modality ({e.mods}): `imod {nm} with H` where the goal has an update modality]")
+      else if sg.bridge then s!"  [after `{sg.tac} {nm}` this step applies]"
+      else if e.proj.isEmpty && sg.tac == "iapply" then "" else s!"  [`{sg.tac} {nm}`]"
+    ls := ls.push s!"  {← lemSig e.name}{how}"
+  return "lemmas that apply to this goal:\n" ++ "\n".intercalate ls.toList
+
+/-- unification as the proof mode's instances do it: without unfolding definitions -/
+def deq (a b : Expr) : MetaM Bool := do
+  try withCurrHeartbeats <| withTheReader Core.Context (fun c => { c with maxHeartbeats := 300 * 1000 }) <|
+    withTransparency .instances <| isDefEq a b
+  catch _ => pure false
+
+/-- … and with definitions unfolded -/
+def deqUnfold (a b : Expr) : MetaM Bool := do
+  try withCurrHeartbeats <| withTheReader Core.Context (fun c => { c with maxHeartbeats := 300 * 1000 }) <| isDefEq a b
+  catch _ => pure false
+
+/-- a note when two different-looking terms are equal by definition: the definition to unfold -/
+def unfoldNote (a b : Expr) : MetaM (String × List Name) := do
+  let sv ← Meta.saveState
+  let eq ← deqUnfold a b
+  sv.restore
+  unless eq do return ("", [])
+  let defOf (e : Expr) : MetaM (Option Name) := do
+    match e.getAppFn with
+    | .const n _ => if (← (try unfoldDefinition? e catch _ => pure none)).isSome then pure (some n) else pure none
+    | _ => pure none
+  let ds := ((← defOf a).toList ++ (← defOf b).toList).eraseDups
+  let which := if ds.isEmpty then "" else s!" (`iunfold {" ".intercalate (ds.map toString)}`, or `… at H` for a hypothesis)"
+  return (s!" — these are equal by definition, but the proof mode does not unfold definitions when it matches{which}", ds)
+
+structure Diff where
+  left : String
+  right : String
+  /-- enclosing connectives -/
+  path : List String
+  /-- set when the two are equal by definition -/
+  note : String
+  /-- … and the definitions to unfold for that -/
+  defs : List Name := []
+
+/-- Where two propositions first differ; `none` when they unify. -/
+partial def firstDiff (a b : Expr) (path : List String) (fuel : Nat := 12) : MetaM (Option Diff) := do
+  if ← deq a b then return none
+  let a := (← instantiateMVars a).consumeMData.headBeta
+  let b := (← instantiateMVars b).consumeMData.headBeta
+  let leaf : MetaM (Option Diff) := do
+    let (note, defs) ← unfoldNote a b
+    return some ⟨← ppShort a, ← ppShort b, path, note, defs⟩
+  if fuel == 0 then return ← leaf
+  match a, b with
+  | .lam n d ba bi, .lam _ d' bb _ =>
+    if !(← deq d d') then return ← leaf
+    withLocalDecl n bi d fun x => firstDiff (ba.instantiate1 x) (bb.instantiate1 x) path (fuel - 1)
+  | _, _ =>
+    let fa := a.getAppFn
+    let fb := b.getAppFn
+    if fa.isConst && fb.isConst && fa.constName! == fb.constName! && a.getAppNumArgs == b.getAppNumArgs
+        && a.getAppNumArgs > 0 then
+      let as := a.getAppArgs
+      let bs := b.getAppArgs
+      let info ← getFunInfoNArgs fa as.size
+      let nm := (fa.constName!.components.getLast?.map toString).getD ""
+      for i in [0:as.size] do
+        unless ← deq as[i]! bs[i]! do
+          -- an implicit argument (a type, an instance) differs: show the terms themselves
+          if !((info.paramInfo[i]?.map (·.isExplicit)).getD true) then return ← leaf
+          return ← firstDiff as[i]! bs[i]! (path ++ [nm]) (fuel - 1)
+      return ← leaf
+    return ← leaf
+
+def diffText (what whatB : String) (d : Diff) : String :=
+  let inside := if d.path.isEmpty then "" else s!" (inside `{" › ".intercalate d.path}`)"
+  s!"first difference{inside}: {what} has `{d.left}`, {whatB} has `{d.right}`{d.note}"
+
+/-- split at spaces outside brackets -/
+def topTokens (s : String) : Array String := Id.run do
+  let mut out : Array String := #[]
+  let mut cur := ""
+  let mut depth := 0
+  for c in s.toList do
+    if isOpenB c then depth := depth + 1
+    if isCloseB c then depth := depth - 1
+    if (c == ' ' || c == '\n') && depth == 0 then
+      if !cur.isEmpty then out := out.push cur
+      cur := ""
+    else cur := cur.push c
+  if !cur.isEmpty then out := out.push cur
+  return out
+
+structure ApplyParts where
+  kw : String
+  term : String
+  res : Array String
+  /-- the step adds the conclusion to the context (no goal to match) -/
+  forward : Bool
+
+/-- lemma and resources of an apply-like step -/
+def parseApply (src : String) : Option ApplyParts := Id.run do
+  if src.contains '\n' then return none
+  let kw := firstWord src
+  let rest := (src.drop kw.length).toString.trimAscii.toString
+  let cutLast (s sep : String) : String :=
+    let ps := s.splitOn sep
+    if ps.length > 1 then sep.intercalate ps.dropLast else s
+  if ["iapply", "wp_apply", "iexact", "twp_apply"].contains kw then
+    let ps := rest.splitOn " $$ "
+    return some ⟨kw, ps[0]!.trimAscii.toString, topTokens (cutLast (ps.getD 1 "") " with "), false⟩
+  if kw == "use" || kw == "get" then
+    let body := cutLast rest " as "
+    let ps := body.splitOn " : "
+    return some ⟨kw, ps[0]!.trimAscii.toString, topTokens (" : ".intercalate ps.tail!), kw == "get"⟩
+  if ["icases", "imod", "ispecialize"].contains kw then
+    let body := cutLast rest " with "
+    let ps := body.splitOn " $$ "
+    if ps.length < 2 then return none
+    return some ⟨kw, ps[0]!.trimAscii.toString, topTokens ps[1]!, true⟩
+  if kw == "ihave" then
+    let ps := rest.splitOn " := "
+    if ps.length != 2 then return none
+    let qs := ps[1]!.splitOn " $$ "
+    if qs.length < 2 then return none
+    return some ⟨kw, qs[0]!.trimAscii.toString, topTokens qs[1]!, true⟩
+  return none
+
+def peelMods (e : Expr) : MetaM (Expr × List String) := do
+  let mut e := (← instantiateMVars e).consumeMData
+  let mut ms : List String := []
+  for _ in [0:8] do
+    match modalityName? e with
+    | some m => ms := ms ++ [m]; e := (← instantiateMVars e.appArg!).consumeMData
+    | none => break
+  return (e, ms)
+
+/-- The explanation of a failing apply step (`explain`) and the lemmas that fit instead (`suggest`). -/
+def applyHints (src : String) (err : StepErr) : EngM (String × Array String) := do
+  let cfg ← read
+  unless cfg.suggest || cfg.explain do return ("", #[])
+  let some g := (← Tactic.getUnsolvedGoals).head? | return ("", #[])
+  let some ap := parseApply src |
+    -- any other failing step: the lemmas that apply to the goal it was run on
+    if cfg.suggestAll then
+      let sv ← Tactic.saveState
+      let found ← try timed "hint.search" (matchingLemmas none (fun _ => false)) catch _ => pure #[]
+      sv.restore (restoreInfo := false)
+      return (← suggText found, #[])
+    return ("", #[])
+  let has (k : String) : Bool := (err.msg.splitOn k).length > 1
+  let unknown := has "Unknown identifier" || has "Unknown constant"
+  let premErr := has "IntoWand"
+  let conclErr := has "cannot apply" || has "cannot unify" || has "could not unify" || has "not an entailment"
+  unless unknown || premErr || conclErr || cfg.suggestAll do return ("", #[])
+  -- (`wp_apply` matches the lemma against a subterm of the goal: nothing to compare the conclusion with)
+  let inCtx := ap.kw == "wp_apply" || ap.kw == "twp_apply"
+  let sv ← Tactic.saveState
+  let mut out : Array String := #[]
+  let mut fixes : Array String := #[]
+  -- does the conclusion of the lemma fit the goal? (`none`: not known)
+  let mut conclFits : Option Bool := none
+  if !unknown then
+    try
+      let r ← g.withContext do
+        let gt := (← instantiateMVars (← g.getType)).consumeMData
+        let hyps := if gt.isAppOf cEntails' && gt.getAppNumArgs == 4 then hypTypesOf (gt.getArg! 2) #[] else #[]
+        -- the statement of the lemma: a hypothesis of the context, or a term
+        let stmt? : Option (Option Expr × Expr) ← (do
+          if let some (_, ty) := hyps.find? (·.1 == ap.term) then return some (none, ty)
+          let .ok stx := Parser.runParserCategory (← getEnv) `term ap.term | return none
+          let e ← try Term.withoutErrToSorry (Tactic.elabTerm stx none (mayPostpone := true)) catch _ => return none
+          let (_, _, body) ← forallMetaTelescope (← instantiateMVars (← inferType e))
+          let some (_, lhs?, rhs) := (entailParts (← instantiateMVars body))[0]? | return none
+          return some (lhs?, rhs))
+        let some (lhs?, rhs) := stmt? | return (none, #[], #[])
+        let stages ← stripStages rhs (match lhs? with | some l => #[l] | none => #[]) (unfold := true)
+        let mut msgs : Array String := #[]
+        let mut fx : Array String := #[]
+        let mut fits : Option Bool := none
+        let mut prems : Array Expr := stages.back!.2
+        if !ap.forward && !inCtx then
+          let some (_, goal) ← goalConcl? | return (none, #[], #[])
+          let mut hit := false
+          for (c, ps) in stages do
+            if !hit then
+              if ← deq c goal then
+                hit := true
+                prems := ps
+          fits := some hit
+          -- (when the tactic itself complains about a premise, it got past the conclusion)
+          if !hit && cfg.explain && conclErr && !premErr then
+            let concl := stages.back!.1
+            let (goalCore, gm) ← peelMods goal
+            let (conclCore, cm) ← peelMods concl
+            if !gm.isEmpty && cm.isEmpty && (← deq concl goalCore) then
+              msgs := msgs.push s!"`{ap.term}` fits the goal below its leading modality ({", ".intercalate gm}): remove that first (`imodintro`, `inext`), or apply a lemma that concludes under it"
+            else if !cm.isEmpty && gm.isEmpty && (← deq conclCore goal) then
+              msgs := msgs.push s!"`{ap.term}` concludes under a modality ({", ".intercalate cm}) that the goal does not have: `imod {ap.term} … with H` gives its conclusion as a hypothesis when the goal can absorb the modality"
+            else
+              let cs ← ppShort concl 200
+              match ← firstDiff concl goal [] with
+              | some d =>
+                fx := fx ++ (d.defs.map fun n => s!"iunfold {n}").toArray
+                -- (two different statements as a whole: the error message shows them already)
+                if !d.path.isEmpty || !d.note.isEmpty then
+                  let top := if d.path.isEmpty then s!"`{ap.term}` concludes `{cs}`, which is not the form of the goal{d.note}" else
+                    s!"`{ap.term}` concludes `{cs}`; against the goal, {diffText "the lemma" "the goal" d}"
+                  msgs := msgs.push top
+              | none => pure ()
+        -- premises against the hypotheses given for them
+        if cfg.explain && premErr && fits != some false then
+          let toks := ap.res.filter fun t => !t.startsWith "%"
+          for i in [0:toks.size] do
+            let tk := toks[i]!
+            let nm := if tk.startsWith "#" then (tk.drop 1).toString else tk
+            let some (_, hty) := hyps.find? (·.1 == nm) | continue
+            let some p := prems[i]? |
+              msgs := msgs.push s!"`{ap.term}` has {prems.size} premise(s); there is none for `{tk}`"
+              break
+            let (pCore, pm) ← peelMods p
+            let (hCore, hm) ← peelMods hty
+            let svM ← Meta.saveState
+            if ← deq pCore hCore then
+              if pm.isEmpty && !(hm.filter (fun m => m != "intuitionistically" && m != "persistently")).isEmpty then
+                msgs := msgs.push s!"`{nm}` is under a modality ({", ".intercalate hm}) that the premise `{← ppShort p 120}` does not have: eliminate it first (`imod {nm}`)"
+              continue
+            svM.restore
+            -- does it fit another premise?
+            let mut other : Option Nat := none
+            for j in [0:prems.size] do
+              if j != i && other.isNone then
+                let s2 ← Meta.saveState
+                if ← deq (← peelMods prems[j]!).1 hCore then other := some j
+                s2.restore
+            let whereTo := match other with
+              | some j => s!" (it fits premise {j + 1}; the resources are given in the order of the premises)"
+              | none => ""
+            let sepNote := if pCore.isAppOf `Iris.BI.BIBase.sep && !hCore.isAppOf `Iris.BI.BIBase.sep then
+              " (this premise is a `∗` of several parts: give the hypotheses for it as one group `[H1 H2]`)" else ""
+            match ← firstDiff pCore hCore [] with
+            | some d =>
+              fx := fx ++ (d.defs.map fun n => s!"iunfold {n} at {nm}").toArray
+              msgs := msgs.push s!"`{nm}` does not fit premise {i + 1} of `{ap.term}`, `{← ppShort p 160}`{whereTo}{sepNote}; {diffText "the premise" s!"`{nm}`" d}"
+            | none => pure ()
+            break
+        return (fits, msgs, fx)
+      conclFits := r.1
+      out := out ++ r.2.1
+      fixes := r.2.2
+    catch _ => pure ()
+    sv.restore (restoreInfo := false)
+  -- lemmas that fit the goal, when this one does not (or does not exist)
+  if cfg.suggest && !ap.forward && !premErr && (unknown || conclFits == some false || cfg.suggestAll) then
+    let bare := ((ap.term.splitOn " ")[0]!.replace "(" "")
+    let found ← try timed "hint.search" (matchingLemmas (some src) (fun n => n == bare || n.endsWith ("." ++ bare)))
+      catch e => do
+        if (← IO.getEnv "IPX_HINTDBG").isSome then out := out.push s!"(suggest failed: {← e.toMessageData.toString})"
+        pure #[]
+    sv.restore (restoreInfo := false)
+    let t ← suggText found
+    if !t.isEmpty then out := out.push t
+  return ("\n".intercalate out.toList, fixes)
+
 mutual
 partial def runSeq (seq : Syntax) (finish : EngM Bool := pure true) : EngM Bool :=
   runFrom (seqItems seq) 0 finish
@@ -1913,9 +2472,20 @@ partial def runStep (t : Syntax) (isLast : Bool) (nextKw : String := "") : EngM 
             state := st
             line := lineOf cfg sp
             src := ((cfg.script.splitOn "\n").getD (line - 1) "").trimAscii.toString
+      let whole := dedent (sub cfg.script a b) (colOf cfg a)
       src := (src.takeWhile (· != '\n')).toString
       let lem ← try usedLemmaSigs src catch _ => pure ""
-      addFail line src err.msg state lem
+      -- (only for a step that failed itself: the state is the one before it)
+      let (hint, fixes) ← if line == lineOf cfg a then (try timed "hints" (applyHints whole err) catch _ => pure ("", #[]))
+        else pure ("", #[])
+      -- a definition whose unfolding alone makes the lemma fit: unfold it (the explanation found which)
+      if cfg.repair && !cfg.speculating then
+        for fx in fixes do
+          let src' := fx ++ "\n" ++ whole
+          if ← tryText src' then
+            addEdit a b (reindent src' (colOf cfg a)) s!"L{line}: inserted `{fx}` (the lemma fits only with this definition unfolded)"
+            return true
+      addFail line src err.msg state lem hint
       return false
 end
 
@@ -2022,6 +2592,8 @@ structure ReqCfg where
   environment first — e.g. no equation lemma is realized before the check) -/
   checkOnly : Bool := false
   flow : Bool := false
+  /-- "s": suggest lemmas that fit the goal, "e": explain mismatches -/
+  hints : String := ""
 
 /-- Run a parsed script on a hole. Returns (success, repairedScript, notes, fails, openState). -/
 def runParsed (h : HoleInfo) (script : String) (seq : Syntax) (pmctx : Parser.ParserModuleContext)
@@ -2034,6 +2606,7 @@ def runParsed (h : HoleInfo) (script : String) (seq : Syntax) (pmctx : Parser.Pa
   let noAssume := (← IO.getEnv "IPX_NO_ASSUME").isSome
   let cfg : IpX.Cfg := {
     skipRepair := !noSkip, assumeHave := !noAssume, flow := rc.flow,
+    suggest := rc.hints.contains 's', explain := rc.hints.contains 'e', suggestAll := rc.hints.contains 'a',
     noEnter := (← IO.getEnv "IPX_NOENTER").isSome,
     script := script, fileMap := FileMap.ofString script, pmctx := pmctx, closers := rc.closers,
     preps := rc.preps, alts := rc.alts, aliases := rc.aliases, nameIndex := rc.nameIndex,
@@ -2084,14 +2657,14 @@ def runParsed (h : HoleInfo) (script : String) (seq : Syntax) (pmctx : Parser.Pa
         let why := if e.hasSorry then
             "the script closes the goal but its proof term contains `sorry`: a step (`unfold f`, `delta f`, `simp [f]`, `rw [f]`) unfolds a definition whose own proof fields are still `sorry`. State the unfolded goal with `change …`/`show …` instead, or apply the lemma directly (it unifies up to unfolding)."
           else "the script closes the goal but leaves metavariables (an argument `_`/`?_` was never determined): give it explicitly"
-        rs := { rs with fails := rs.fails.push ⟨0, "(whole script)", why, "", ""⟩ }
+        rs := { rs with fails := rs.fails.push ⟨0, "(whole script)", why, "", "", ""⟩ }
       return (good, rs, r.2.2)
     termAct.run' { declName? := some declName }
   try
     let (good, rs, openSt) ← ctx.runMetaM {} act
     pure (good, applyEdits script rs.edits, rs.notes, rs.fails, openSt)
   catch e =>
-    pure (false, script, #[], #[⟨0, "", s!"engine error: {e}", "", ""⟩], "")
+    pure (false, script, #[], #[⟨0, "", s!"engine error: {e}", "", "", ""⟩], "")
 
 /-- Run one script on one hole. Returns (success, repairedScript, notes, fails, openState). -/
 def runHole (h0 : HoleInfo) (script : String) (rc : ReqCfg) (declName : Name) :
@@ -2137,8 +2710,8 @@ def runHole (h0 : HoleInfo) (script : String) (rc : ReqCfg) (declName : Name) :
         break
       | .error _ => k := k - 1; tries := tries + 1
     if !pre.isEmpty then
-      return (false, script, #[], pre.push ⟨line, src, "syntax error:" ++ msg, "", ""⟩, "")
-    return (false, script, #[], #[⟨line, src, "syntax error:" ++ msg, state, ""⟩], "")
+      return (false, script, #[], pre.push ⟨line, src, "syntax error:" ++ msg, "", "", ""⟩, "")
+    return (false, script, #[], #[⟨line, src, "syntax error:" ++ msg, state, "", ""⟩], "")
 
 def fillDecl (decl : String) (holes : Array (Array Nat)) (scripts : Array String) : String := Id.run do
   let mut out := ""
@@ -2281,7 +2854,8 @@ unsafe def main (args : List String) : IO UInt32 := do
   let allowSorry := (req.getObjValAs? Bool "allowSorry").toOption.getD false
   let searchHb := (req.getObjValAs? Nat "searchHb").toOption.getD 4000
   let flow := (req.getObjValAs? Bool "flow").toOption.getD false
-  let rcBase : ReqCfg := { allowSorry, envPre := cst.env, closers, preps, alts, aliases, nameIndex := {}, tokIndex := {}, maxRepairs, repair, searchHb, flow }
+  let hints := (req.getObjValAs? String "hints").toOption.getD ((← IO.getEnv "IPX_HINTS").getD "")
+  let rcBase : ReqCfg := { allowSorry, envPre := cst.env, closers, preps, alts, aliases, nameIndex := {}, tokIndex := {}, maxRepairs, repair, searchHb, flow, hints }
   let getRc (rc : ReqCfg) : ReqCfg :=
     if rc.repair then { rc with nameIndex := idxTask.get.1, tokIndex := idxTask.get.2 } else rc
   let rc0 := rcBase
@@ -2314,7 +2888,7 @@ unsafe def main (args : List String) : IO UInt32 := do
           notes := notes ++ ns
           if !ok then good := false
           for f in fs do
-            fails := fails.push (Json.mkObj [("line", f.line), ("src", f.src), ("msg", f.msg), ("state", f.state), ("lemmas", f.lemmas), ("hole", hi)])
+            fails := fails.push (Json.mkObj [("line", f.line), ("src", f.src), ("msg", f.msg), ("state", f.state), ("lemmas", f.lemmas), ("hint", f.hint), ("hole", hi)])
           if !openSt.isEmpty then opens := opens.push openSt
         hi := hi + 1
       let t1 ← IO.monoMsNow
@@ -2362,6 +2936,7 @@ unsafe def main (args : List String) : IO UInt32 := do
               repair := (rq.getObjValAs? Bool "repair").toOption.getD rc0.repair
               checkOnly := (rq.getObjValAs? Bool "checkOnly").toOption.getD false
               flow := (rq.getObjValAs? Bool "flow").toOption.getD rc0.flow
+              hints := (rq.getObjValAs? String "hints").toOption.getD rc0.hints
               closers := (rq.getObjValAs? (Array String) "closers").toOption.getD rc0.closers
               maxRepairs := (rq.getObjValAs? Nat "maxRepairs").toOption.getD rc0.maxRepairs }
             pure (header (← process cs rc))
