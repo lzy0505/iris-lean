@@ -157,7 +157,11 @@ def run_task(task, args, arm, armdir, hook):
     prompt = open(f"{armdir}/{fields.pop('_prompt', None) or arm['prompt']}").read().format(**fields)
     open(f"{outdir}/prompt.txt", "w").write(prompt)
     prep = time.time() - tprep
-    kod = bool(arm.get("kill_on_done"))
+    # stop rule: the session is ended as soon as a verified proof is in the file.  `kill_on_done`: the proof
+    # tool reports it (.ip/done);  `stop_on_verified`: the harness watches the file and runs the final check
+    # itself on every change (for arms without the tool, so that both get the same stop rule)
+    stopv = bool(arm.get("stop_on_verified"))
+    kod = bool(arm.get("kill_on_done")) or stopv
     agent = agents.AGENTS[args.agent]
     cmd, on_stdin = agent.command(ws, arm, args)
     if not on_stdin:
@@ -170,15 +174,54 @@ def run_task(task, args, arm, armdir, hook):
         p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=er, text=True, env=env,
                              start_new_session=True, cwd=ws if getattr(agent, "cwd_is_ws", False) else None)
 
+        live = dict(tid=None, started=0)
+
         def pump():
             for line in p.stdout:
                 line = line.rstrip("\n")
                 if line.startswith("{"):
+                    if live["tid"] is None and '"thread.started"' in line:
+                        try:
+                            live["tid"] = json.loads(line).get("thread_id")
+                        except Exception:
+                            pass
+                    if '"item.started"' in line and '"command_execution"' in line:
+                        live["started"] += 1
                     line = '{"t":%.2f,' % (time.time() - t0) + line[1:]
                 ev.write(line + "\n"); ev.flush()
         th = threading.Thread(target=pump, daemon=True); th.start()
         import signal
         killed = False
+        verified = threading.Event(); over = threading.Event()
+
+        def watch():
+            path = f"{ws}/{relfile(task)}"
+            last = open(path, "rb").read()
+            while not over.is_set():
+                time.sleep(0.1)
+                try:
+                    cur = open(path, "rb").read()
+                except OSError:
+                    continue
+                if cur == last:
+                    continue
+                last = cur
+                try:
+                    ok_now = verify(task, args.tree, ws)[0]
+                except Exception:
+                    ok_now = False
+                if ok_now:
+                    try:
+                        same = open(path, "rb").read() == cur
+                    except OSError:
+                        same = False
+                    if same:
+                        verified.set()
+                        return
+                    last = None
+        if stopv:
+            threading.Thread(target=watch, daemon=True).start()
+        t_done = None
         try:
             if on_stdin:
                 p.stdin.write(prompt)
@@ -186,7 +229,8 @@ def run_task(task, args, arm, armdir, hook):
             if kod:
                 # the proof tool writes .ip/done once a verified proof is in the file: end the session
                 while p.poll() is None:
-                    if os.path.exists(f"{ws}/.ip/done"):
+                    if os.path.exists(f"{ws}/.ip/done") or verified.is_set():
+                        t_done = time.time() - t0
                         killed = True
                         try:
                             os.killpg(p.pid, signal.SIGKILL)
@@ -206,11 +250,12 @@ def run_task(task, args, arm, armdir, hook):
             except Exception:
                 pass
             p.wait()
+        over.set()
         th.join(timeout=10)
-    wall = time.time() - t0
+    wall = t_done if (killed and t_done is not None) else time.time() - t0
     if hook and hasattr(hook, "cleanup"):
         hook.cleanup(ws)
-    pr = agent.parse(f"{outdir}/events.jsonl", outdir, killed, kod)
+    pr = agent.parse(f"{outdir}/events.jsonl", outdir, killed, kod, one_cmd_per_call=bool(arm.get("kill_on_done")))
     usage, turns, ncmd, nmsg, ncalls, n429 = pr["usage"], pr["turns"], pr["ncmd"], pr["nitems"], pr["ncalls"], pr["n429"]
     if pr.get("warn"):
         print(f"[{args.arm}] WARN {tid}: {pr['warn']}", flush=True)
@@ -227,8 +272,8 @@ def run_task(task, args, arm, armdir, hook):
             cms = check_ms(task, args.tree, open(f"{outdir}/final.lean", "rb").read())
     except Exception:
         pass
-    res = dict(id=tid, arm=args.arm, agent=agent.name, ok=ok, prep=prep, check_ms=cms, why=why if not ok else "", proof=why if ok else "",
-               wall=wall, n429=n429, ncalls=ncalls, killed=killed, timed_out=timed_out, infra=(turns == 0 and not timed_out), ncmd=ncmd, nitems=nmsg, ref_lines=task["ref_lines"], **usage)
+    res = dict(id=tid, arm=args.arm, agent=agent.name, model=args.model_used, effort=args.effort_used, ok=ok, prep=prep, check_ms=cms, why=why if not ok else "", proof=why if ok else "",
+               wall=wall, imputed_calls=pr.get("imputed", 0), n429=n429, ncalls=ncalls, killed=killed, timed_out=timed_out, infra=(turns == 0 and not timed_out), ncmd=ncmd, nitems=nmsg, ref_lines=task["ref_lines"], **usage)
     json.dump(res, open(resf, "w"), indent=1)
     if not args.keep_ws:
         shutil.rmtree(ws, ignore_errors=True)
@@ -274,6 +319,8 @@ def main():
     ap.add_argument("--timeout", type=int, default=1800)
     ap.add_argument("--force", action="store_true")
     ap.add_argument("--keep-ws", action="store_true")
+    ap.add_argument("--model", help="model for every task (default: the agent CLI's configured model)")
+    ap.add_argument("--effort", help="reasoning effort (default: the agent CLI's configured one)")
     args = ap.parse_args()
     if args.work is None:
         args.work = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(args.out))), "work")
@@ -283,6 +330,12 @@ def main():
     sys.path.insert(0, snap)
     armdir = f"{snap}/arms/{args.arm}"
     arm = json.load(open(f"{armdir}/arm.json"))
+    if args.model:
+        arm["model"] = args.model
+    if args.effort:
+        arm["effort"] = args.effort
+    # the model and effort in force are recorded with every result (the CLI's own configuration when not given)
+    args.model_used, args.effort_used = agents.AGENTS[args.agent].configured(arm)
     hook = None
     if os.path.exists(f"{armdir}/hook.py"):
         spec = importlib.util.spec_from_file_location("hook", f"{armdir}/hook.py")

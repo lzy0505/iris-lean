@@ -25,8 +25,33 @@ def _events(path):
 class Codex:
     name = "codex"
 
+    def configured(self, arm):
+        """(model, reasoning effort) a session of this arm runs with."""
+        cfg = ""
+        try:
+            cfg = open(os.path.expanduser("~/.codex/config.toml")).read()
+        except OSError:
+            pass
+        import re
+        m = re.search(r'^model\s*=\s*"([^"]*)"', cfg, re.M)
+        e = re.search(r'^model_reasoning_effort\s*=\s*"([^"]*)"', cfg, re.M)
+        return arm.get("model") or (m.group(1) if m else None), arm.get("effort") or (e.group(1) if e else None)
+
+    def live_calls(self, tid):
+        """Number of model calls whose usage the session log holds so far (None: log not found)."""
+        if not tid:
+            return None
+        fs = glob.glob(os.path.expanduser(f"~/.codex/sessions/*/*/*/rollout-*{tid}.jsonl"))
+        if not fs:
+            return None
+        try:
+            return sum(1 for line in open(fs[0]) if '"token_usage_record"' in line)
+        except OSError:
+            return None
+
     def command(self, ws, arm, args):
-        kod = bool(arm.get("kill_on_done"))
+        # a session that the harness ends keeps its log: the per-call usage is read from it
+        kod = bool(arm.get("kill_on_done") or arm.get("stop_on_verified"))
         cmd = ["codex", "exec", "--json"] + ([] if kod else ["--ephemeral"]) + [
             "--skip-git-repo-check", "--no-read-memories",
             "--web-search", "disabled", "-s", "workspace-write", "-c", 'approval_policy="never"', "-C", ws]
@@ -49,7 +74,7 @@ class Codex:
         fs = glob.glob(os.path.expanduser(f"~/.codex/sessions/*/*/*/rollout-*{tid}.jsonl"))
         if not fs:
             return None
-        usage = dict.fromkeys(USAGE_KEYS, 0); n = 0
+        usage = dict.fromkeys(USAGE_KEYS, 0); n = 0; last = None
         with open(f"{outdir}/usage.jsonl", "w") as out:
             for e in _events(fs[0]):
                 if e.get("type") != "token_usage_record":
@@ -57,17 +82,19 @@ class Codex:
                 u = e["payload"].get("usage", {})
                 for k in usage:
                     usage[k] += u.get(k, 0)
-                n += 1
+                n += 1; last = u
                 out.write(json.dumps(dict(ts=e.get("timestamp"), **u)) + "\n")
         try:
             os.unlink(fs[0])
         except Exception:
             pass
-        return usage, n
+        return usage, n, last
 
-    def parse(self, events_file, outdir, killed, kod):
-        usage = dict.fromkeys(USAGE_KEYS, 0); ncmd = nmsg = turns = 0
+    def parse(self, events_file, outdir, killed, kod, one_cmd_per_call=False):
+        usage = dict.fromkeys(USAGE_KEYS, 0); ncmd = nmsg = turns = started = 0
         for e in _events(events_file):
+            if e.get("type") == "item.started" and e.get("item", {}).get("type") == "command_execution":
+                started += 1
             if e.get("type") == "turn.completed":
                 turns += 1
                 for k in usage:
@@ -77,9 +104,18 @@ class Codex:
                     ncmd += 1
                 nmsg += 1
         n429 = open(events_file).read().count("429 Too Many")
-        ncalls = None; warn = None
+        ncalls = None; warn = None; imputed = 0
         if kod:
             ru = self._rollout(events_file, outdir)
+            if ru is not None and killed and one_cmd_per_call and 0 < ru[1] < started:
+                # A killed session can lack the usage record of its last model call (the log is written
+                # lazily).  With the proof tool every call runs one command, so the gap is known: count the
+                # missing calls like the last recorded one.
+                imputed = started - ru[1]
+                u = dict(ru[0])
+                for k in u:
+                    u[k] += imputed * ru[2].get(k, 0)
+                ru = (u, started, ru[2])
             if ru is not None:
                 if turns and not killed and ru[0]["input_tokens"] != usage["input_tokens"]:
                     warn = f"usage mismatch: rollout {ru[0]} vs events {usage}"
@@ -87,7 +123,7 @@ class Codex:
                     usage = ru[0]
                 ncalls = ru[1]
                 turns = max(turns, 1 if ru[1] else 0)
-        return dict(usage=usage, turns=turns, ncmd=ncmd, nitems=nmsg, ncalls=ncalls, n429=n429, warn=warn)
+        return dict(usage=usage, turns=turns, ncmd=ncmd, nitems=nmsg, ncalls=ncalls, n429=n429, warn=warn, imputed=imputed)
 
 
 class Agy:
@@ -110,7 +146,10 @@ class Agy:
 
     cwd_is_ws = True
 
-    def parse(self, events_file, outdir, killed, kod):
+    def configured(self, arm):
+        return arm.get("agy_model") or arm.get("model"), arm.get("effort")
+
+    def parse(self, events_file, outdir, killed, kod, one_cmd_per_call=False):
         usage = dict.fromkeys(USAGE_KEYS, 0); ncmd = nitems = turns = 0; ncalls = 0
         final = None
         for e in _events(events_file):

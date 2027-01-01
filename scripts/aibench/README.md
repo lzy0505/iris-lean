@@ -18,7 +18,8 @@ Metrics per solved task: wall time (harness preparation + agent session + check 
 token cost `(input - cached) + 0.1*cached + 8*output`. `stats.py` reports both, also restricted to tasks
 without API rate-limit errors (`--no429`).
 
-The baseline arm (`arms/base`) gives codex the sorried checkout and a `./lean-check` command.
+The baseline arm (`arms/base`) gives codex the sorried checkout and a `./lean-check` command. Whether the
+comparison is fair (stop rule, hidden proofs, accounting) is examined in "Fairness audit" below.
 
 ## The AI proof mode (arm `h7`)
 
@@ -267,6 +268,92 @@ Conclusion: lemma suggestions and mismatch explanations at the failing step do n
 matching (a suggested lemma was one the proof later used in about half of the cases where suggestions
 appeared in the replay) but how seldom the failing line is the place where a lemma is missing.
 
+## Fairness audit of the benchmark (2027-01-01)
+
+What was checked, and what came out:
+
+| question | finding |
+|---|---|
+| Can an agent read the hidden proofs? | No access in any logged command: all commands of the baseline run, the final run and two held-out runs (about 14 000) were scanned for the original checkout, `tasks.json` (holds the reference proofs), git history, other workspaces, result directories, session logs, parent directories and the web. |
+| Does the prompt context of the AI mode use hidden proofs? | No. The declaration index is built from the sorried tree (no task has a proof body in it); "uses in proofs" features see only the proofs that stay in the tree, which the baseline can read as well. The ranker weights were fitted on the 100 dev tasks. |
+| Same model, effort, sandbox, time limit, final check? | Yes (`gpt-6.2-sol`, effort high, from the codex configuration; `run.py` now records both in every result and takes `--model`/`--effort`). |
+| Is all harness time counted? | Yes: workspace and prompt preparation (context pack, engine start) and the check of the final proof are part of the wall time of both arms. One-time setup (index, building Bubble and `ipx`) is not. |
+| Are accepted proofs real proofs? | Yes. `realcheck.py` re-checks every accepted proof in the original library (all other proofs present, no `sorry`): baseline 860 of 860, AI mode full run 863 of 863, held-out run 300 of 300. |
+| **Stop rule** | Unequal: the AI mode's session is ended when the tool has a verified proof, the baseline went on to write a closing message (2.8 s, 5.4 % of its wall time in old logs). Fixed below: arm `bs` is the baseline with the same rule (the harness watches the file and ends the session when it verifies). |
+| **Token log of a killed session** | In about 1 % of AI-mode sessions the log lacked the usage of the last model call (8 of 863; 4 of them had no usage at all and were left out of the averages): about 0.2 % of the tokens. `run.py` now counts a missing call like the last recorded one (`imputed_calls`). |
+| Rate limits, time of day | The full runs of the two arms were not concurrent and only the baseline had rate-limit errors. Already handled by the paired concurrent runs; the comparison below is another one. |
+
+Four arms at the same time on 120 fresh held-out tasks (never used before; every arm solved all of them),
+per task; reductions against the original baseline with 95 % paired bootstrap intervals (`fairstats.py`):
+
+| arm | wall s | cost units | wall reduction | cost reduction |
+|---|---|---|---|---|
+| `base` (original baseline) | 48.0 | 59.1k | | |
+| `bs` = `base` + same stop rule | 47.7 | 56.1k | 0.7 % [−5.1, 6.3] | 5.2 % [−0.6, 10.6] |
+| `bsc` = `bs` + the AI mode's prompt context (proof state, tactic cheat sheet, context pack) | 39.5 | 45.5k | 17.7 % [11.7, 23.5] | 23.1 % [16.5, 29.1] |
+| `h8` (AI mode) | 23.5 | 23.0k | 51.0 % [45.5, 56.4] | 61.2 % [57.7, 64.5] |
+
+| comparison | tasks | wall reduction | cost reduction |
+|---|---|---|---|
+| `h8` vs `bs` (same stop rule), all tasks | 119 | 50.7 % [45.0, 56.2] | 59.0 % [55.8, 62.2] |
+| `h8` vs `bs`, tasks without rate-limit errors | 94 | 55.6 % [49.7, 61.4] | 58.8 % [55.3, 62.4] |
+| `h8` vs `bsc` (same stop rule and same prompt context), without rate-limit errors | 89 | 47.0 % [40.6, 52.9] | 49.9 % [44.8, 54.4] |
+
+So the stop rule does not change the result (its effect is not measurable), the 50 % holds against the
+baseline under equal conditions, and of the gain about 15-20 points come from what the prompt contains
+and the rest from the proof tool. Against a baseline that is handed the same context the reduction is
+just under 50 %.
+
+## Proofs of similar theorems (arms `h10`, `bsl`): the leave-one-out rule
+
+In the benchmark every proof is hidden. Under a leave-one-out rule (only the proof asked for is hidden)
+an agent can look at how similar theorems are proved:
+
+* `bsl` = `bs` with a directory `ref/`: the sources with all other proofs put back (`simproofs.py`).
+* `h10` = `h8` with the statements and proofs of the three most similar theorems in the prompt
+  (similarity: idf-weighted overlap of statement tokens, name parts, same file; weights fixed a priori).
+  Without AI, on the dev tasks: the three proofs contain 50 % of the lemma-like names of the reference
+  proof (three random proofs: 11 %).
+
+Four arms at the same time on the other 121 unused held-out tasks (all solved by every arm), per task:
+
+| arm | wall s | cost units | model calls |
+|---|---|---|---|
+| `bs` (all proofs hidden) | 49.6 | 50.1k | 7.2 |
+| `bsl` (other proofs readable) | 39.5 | 33.3k | 5.0 |
+| `h8` (all proofs hidden) | 28.0 | 21.8k | 3.1 |
+| `h10` (three similar proofs shown) | 26.2 | 19.0k | 2.4 |
+
+| comparison | wall reduction | cost reduction |
+|---|---|---|
+| `h10` vs `h8`: what the shown proofs add | 6.6 % [−5.2, 17.0] | 12.9 % [5.8, 19.6] |
+| `bsl` vs `bs`: what readable proofs give the baseline | 20.3 % [13.3, 26.7] | 33.5 % [27.4, 39.3] |
+| `h10` vs `bsl`: both under the leave-one-out rule | 33.7 % [23.8, 43.1] | 42.9 % [36.5, 48.1] |
+| `h8` vs `bs`: both with all proofs hidden (as above) | 43.5 % [36.6, 50.4] | 56.4 % [52.1, 60.2] |
+
+With the similar proofs the AI mode writes 31 % fewer output tokens, has 31 % fewer failed checks and 22 %
+fewer model calls, and its first script is accepted in 60 % of the tasks instead of 44 %. This is the
+first addition since `h7` with a measurable effect on cost; on wall time it is not distinguishable from
+zero in this run, which had rate-limit errors in a third of the sessions of every arm (on the 59 pairs
+without them: wall 24.0 % [13.5, 35.3], cost 14.4 % [5.6, 23.4]).
+
+The baseline gains more from visible proofs than the AI mode (every `bsl` session read `ref/`, 2.8
+commands per task), so under the leave-one-out rule the AI mode's advantage is smaller: a third less
+wall time and 43 % less cost, not a half. `h10` is not the default because it changes what the benchmark
+hides; it is the arm to use when other proofs may be shown.
+
+## A weaker model (`gpt-5.6-luna`): not measured
+
+Planned: `bs` and `h8` with the weakest model the codex CLI offers, on 60 tasks of the fairness run
+(`run.py --model gpt-5.6-luna --timeout 1200`). The run hit the usage limit of the codex account after a
+few tasks (no task finished in either arm), so there is no result. What exists is a two-task smoke test,
+which shows only that the model works in both arms and is far slower than `gpt-6.2-sol`:
+
+| task | `bs` | `h8` | (`gpt-6.2-sol`: `bs` / `h8`) |
+|---|---|---|---|
+| `bi_rtc_right` | solved, 114 s, 10 calls | solved, 71 s, 9 calls | 11 s / 5 s |
+| `wpi_step` | gave up after 51 s with `sorry` left | solved, 585 s, 72 calls | 41 s / 40 s |
+
 ## Layout
 
 | file | purpose |
@@ -281,6 +368,9 @@ appeared in the replay) but how seldom the failing line is the place where a lem
 | `sketcheval.py`, `normprobe.py`, `aipm/` | notation experiments (no AI): lemma-list sketches; tool-introduced flat context; `aipm/AiPM/Flow.lean`: syntax of `use`/`get`/`flat` |
 | `arms/n1`, `flowtrans.py`, `abstats.py` | the notation arm, the translator of reference proofs into it, paired comparison of two runs |
 | `arms/h9`, `hinteval.py` | `h8` + hints for failing apply steps; no-AI replay of logged failures with the hints on |
+| `arms/bs`, `arms/bsc` | baseline with the AI mode's stop rule; the same plus its prompt context |
+| `arms/h10`, `arms/bsl`, `simproofs.py` | leave-one-out rule: AI mode with proofs of similar theorems; baseline with the other proofs readable |
+| `realcheck.py`, `fairstats.py` | accepted proofs re-checked in the original library; several concurrent arms compared with intervals |
 | `agents.py` | agent back ends: `codex` (default), `agy` (untested) |
 
 ## Reproducing
@@ -307,6 +397,14 @@ the same ids and compare them pairwise:
        python3 run.py --arm n1 --tree <tree> --out results/ab_n1 --ids ids.txt --jobs 5 &
        python3 abstats.py results/ab_h8 results/ab_n1            # add --no429 to drop rate-limited tasks
        IPX_NOENTER=1 IPX_FLOW=1 TRANS=1 python3 refcheckx.py <tree> 16 out.json   # translated reference proofs
+
+Fairness run (four arms at once; any subset works) and the check of accepted proofs in the original library:
+
+       for a in base bs bsc h8; do python3 run.py --arm $a --tree <tree> --out results/fair_$a --ids ids.txt --jobs 3 & done; wait
+       python3 fairstats.py results/fair_base results/fair_bs results/fair_bsc results/fair_h8 [--no429]
+       python3 realcheck.py <tree> <original checkout, built> results/fair_h8 results/fair_base
+
+Leave-one-out rule: the same with the arms `bs bsl h8 h10`.  Another model: add `--model NAME [--effort E]`.
 
 The hints A/B is the same with `--arm h9` in place of `n1`; `python3 hinteval.py <tree> results/ab_h8`
 replays the failed checks of a run with the hints on (no AI).

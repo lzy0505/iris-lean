@@ -1,0 +1,18 @@
+You are working in a Lean 4 project: iris-lean (the Iris separation logic framework ported to Lean).
+
+Task: in `{file}`, the proof of `{name}` (declaration starting at line {line}) has been replaced by `by sorry`. Replace that `by sorry` with a complete proof.
+
+The declaration:
+```lean
+{decl}
+```
+
+Rules:
+- Only replace the `by sorry` of that declaration. Do not change anything else in any file: no edits to the statement, no new lemmas, no new imports.
+- The proof must not use `sorry`, `admit`, or axioms.
+- Many other proofs in the project are also `sorry`; leave them alone. You may use those lemmas as usual.
+- Check your work with `{check} {file}` from the current directory (it elaborates the file and prints Lean's messages; it is fast). Do not run `lake`.
+- The Iris proof mode tactics are documented in `docs/tactics.md`.
+- Work only inside the current directory.
+
+You are done when the file elaborates without errors and the declaration no longer uses `sorry`. Then stop; a one-line final answer is enough.
