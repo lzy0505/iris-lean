@@ -169,4 +169,29 @@ class Agy:
         return dict(usage=usage, turns=turns, ncmd=ncmd, nitems=nitems, ncalls=ncalls or None, n429=n429, warn=None)
 
 
-AGENTS = {"codex": Codex(), "agy": Agy()}
+class Sub:
+    """A Claude Code subagent as the coding agent.
+
+    The Claude Code binary refuses headless runs that are started from inside an app session, so the model
+    cannot be launched as a child process.  Instead run.py starts a waiter (subwait.py) per task, which
+    publishes OUT/<task>/ready; the operator session spawns one subagent per ready task (told to read
+    OUT/<task>/prompt.txt and work in the workspace) and touches OUT/<task>/subdone when the subagent
+    returns.  run.py applies its usual stop rule and final check; subusage.py then takes wall time and token
+    usage from the subagent's transcript (calls completed up to the stop time)."""
+    name = "sub"
+
+    def command(self, ws, arm, args):
+        here = os.path.dirname(os.path.abspath(__file__))
+        safe = os.path.basename(ws)
+        return ["python3", f"{here}/subwait.py", f"{args.out}/{safe}", ws], True
+
+    def configured(self, arm):
+        return arm.get("model") or "claude-sonnet-5-6", arm.get("effort")
+
+    def parse(self, events_file, outdir, killed, kod, one_cmd_per_call=False):
+        # placeholder (turns=1 so that the task is not flagged as an infrastructure failure); see subusage.py
+        return dict(usage=dict.fromkeys(USAGE_KEYS, 0), turns=1, ncmd=0, nitems=0, ncalls=None, n429=0,
+                    warn=None)
+
+
+AGENTS = {"codex": Codex(), "agy": Agy(), "sub": Sub()}

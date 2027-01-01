@@ -342,17 +342,75 @@ commands per task), so under the leave-one-out rule the AI mode's advantage is s
 wall time and 43 % less cost, not a half. `h10` is not the default because it changes what the benchmark
 hides; it is the arm to use when other proofs may be shown.
 
-## A weaker model (`gpt-5.6-luna`): not measured
+## Another model: Claude Sonnet 5.6 through Claude Code subagents (2027-01-01)
 
-Planned: `bs` and `h8` with the weakest model the codex CLI offers, on 60 tasks of the fairness run
-(`run.py --model gpt-5.6-luna --timeout 1200`). The run hit the usage limit of the codex account after a
-few tasks (no task finished in either arm), so there is no result. What exists is a two-task smoke test,
-which shows only that the model works in both arms and is far slower than `gpt-6.2-sol`:
+Does the gain carry over to a different model and agent harness?  `bs` (baseline with the same stop rule)
+and `h8` (AI mode), 40 held-out tasks (the first 40 of the fairness run), one session per task and arm,
+both arms of a task at the same time.
 
-| task | `bs` | `h8` | (`gpt-6.2-sol`: `bs` / `h8`) |
+**Harness.**  The Claude Code binary refuses headless runs started from inside an app session, so the model
+runs as a subagent of the operator session (`--agent sub`, see `agents.Sub`): `run.py` prepares the
+workspace, applies its usual stop rule and final check; the subagent is told to read the arm's prompt from
+a file and to work in the workspace; wall time and tokens are taken from the subagent's transcript
+(`subusage.py`: from the prompt to the stop time, model calls completed by then).  Consequences that differ
+from the codex runs:
+
+- Every model call carries the subagent's own context (system prompt, tool definitions, session context):
+  29k input tokens on the first call of a session before the task is even read, in both arms.  Cost units
+  therefore have a floor of roughly 30k per session that neither arm controls.  (Cache writes are counted
+  as uncached input.)
+- Reading the prompt file is one extra model call in both arms.
+- The subagent is not sandboxed; it is told to stay inside the workspace, and `subusage.py` lists every
+  tool call that names a path outside it: none in 80 sessions.
+
+| | solved | wall s | cost units | model calls | output tokens |
+|---|---|---|---|---|---|
+| `bs`, mean over the 39 tasks both solved | 39/40 | 39.2 | 63.5k | 5.0 | 1983 |
+| `h8`, mean | 40/40 | 27.6 | 62.4k | 4.3 | 1597 |
+| reduction [95 % paired bootstrap] | | 29.6 % [1.6, 67.9] | 1.6 % [-20.6, 19.1] | 14 % [-13, 37] | 20 % [-20, 51] |
+| `bs`, median | | 13.8 | 52.7k | 4 | 1458 |
+| `h8`, median | | 7.0 | 38.9k | 2 | 599 |
+| tasks where `h8` is lower | | 35 of 39 | 30 of 39 | 28 of 39 | 36 of 39 |
+
+- **Wall time:** the AI mode is faster on 35 of 39 tasks and halves the median, but the mean reduction is
+  30 % with an interval from 2 % to 68 %.  One task (`heaplangEH_partial_adequate_inv_eq`) took about ten
+  minutes in both arms (586 s and 16 calls with `bs`, 623 s and 35 calls with `h8`) and carries 38 % of the
+  baseline's total time; without it (a post hoc cut) the means are 24.8 s and 11.9 s, a 52 % reduction.
+- **Cost:** no reduction that this sample can show.  The harness floor is more than half of a typical
+  session's cost in both arms (uncached input per session: 30.0k `bs`, 32.4k `h8`), and the AI mode's
+  prompt is larger (19 kB against 1.2 kB).  At the median the cost is 26 % lower.
+- **Solved:** the AI mode solved all 40.  The baseline's one failure is the subagent's own (a shell command
+  that never wrote the file, reported as success).
+- 22 of 40 AI-mode sessions were done with the first script (two model calls: read the prompt, run `./ip`).
+- All 79 accepted proofs are valid in the original library (`realcheck.py`).
+
+So with this model the direction holds (faster on nine tasks in ten, fewer calls, fewer output tokens), but
+the 50 % reduction of the codex runs is not reproduced on the means: wall time is 30 % lower with a wide
+interval, cost is unchanged under this harness.  The sample is 40 tasks and one run per arm.
+
+Sonnet 5.6 is not a weaker model on this benchmark.  The same 39 tasks in the codex fairness run
+(`gpt-6.2-sol`, high effort; a different harness, so only a rough comparison):
+
+| mean (median) | wall s | cost units | model calls |
 |---|---|---|---|
-| `bi_rtc_right` | solved, 114 s, 10 calls | solved, 71 s, 9 calls | 11 s / 5 s |
-| `wpi_step` | gave up after 51 s with `sorry` left | solved, 585 s, 72 calls | 41 s / 40 s |
+| codex `bs` | 52.7 (44.3) | 58.2k (47.7k) | 8.1 |
+| codex `h8` | 23.0 (12.9) | 22.5k (14.1k) | 3.3 |
+| Sonnet `bs` | 39.2 (13.8) | 63.5k (52.7k) | 5.0 |
+| Sonnet `h8` | 27.6 (7.0) | 62.4k (38.9k) | 4.3 |
+
+The Sonnet baseline is already much faster than the codex baseline on the typical task, which leaves the
+AI mode less time to save; its cost is held up by the harness floor.
+
+The run with a weaker codex model (`gpt-5.6-luna`, 60 tasks) hit the usage limit of the codex account before any
+task finished; its two-task smoke test showed only that the model works in both arms and is far slower
+(`bi_rtc_right`: `bs` 114 s, `h8` 71 s; `wpi_step`: `bs` gave up after 51 s, `h8` solved it in 585 s).
+
+**A rule of the final check that was wrong.**  Two baseline sessions of this run were first rejected with
+"prefix changed": the proof started on the line after `:=`, which removed the blank that follows `:=` in
+the sorried file.  `run.verify` now ignores blanks lost before a hole; the two sessions were replayed with
+the stop rule (`subreverify.py`) and count as solved above.  The full codex baseline had two rejections
+with that reason; one of them is accepted under the corrected rule (baseline 861 of 863 instead of 860),
+the other still is not.  No AI-mode run is affected (the tool writes the proof itself).
 
 ## Layout
 
@@ -371,7 +429,8 @@ which shows only that the model works in both arms and is far slower than `gpt-6
 | `arms/bs`, `arms/bsc` | baseline with the AI mode's stop rule; the same plus its prompt context |
 | `arms/h10`, `arms/bsl`, `simproofs.py` | leave-one-out rule: AI mode with proofs of similar theorems; baseline with the other proofs readable |
 | `realcheck.py`, `fairstats.py` | accepted proofs re-checked in the original library; several concurrent arms compared with intervals |
-| `agents.py` | agent back ends: `codex` (default), `agy` (untested) |
+| `agents.py` | agent back ends: `codex` (default), `agy` (untested), `sub` (Claude Code subagents driven by the operator session) |
+| `subwait.py`, `subbatch.py`, `subusage.py`, `subreverify.py` | the `sub` back end: per-task waiter, batch start/finish, usage and wall time from subagent transcripts, replay of rejected sessions under a corrected check |
 
 ## Reproducing
 
@@ -405,6 +464,15 @@ Fairness run (four arms at once; any subset works) and the check of accepted pro
        python3 realcheck.py <tree> <original checkout, built> results/fair_h8 results/fair_base
 
 Leave-one-out rule: the same with the arms `bs bsl h8 h10`.  Another model: add `--model NAME [--effort E]`.
+
+Claude Code subagents as the agent (run from a Claude Code session; `T` = that session's `subagents/`
+transcript directory): per batch of tasks,
+
+       python3 subbatch.py start <tree> results/son batch.txt bs h8     # prints ARM OUTDIR WORKSPACE per task
+       # spawn one subagent per line: "Read OUTDIR/prompt.txt and carry out the task; the workspace is WORKSPACE; ..."
+       python3 subbatch.py finish results/son batch.txt T bs h8         # after all subagents returned
+       python3 subreverify.py <tree> T results/son_bs                   # only for runs made before the check was corrected
+       python3 fairstats.py results/son_bs results/son_h8
 
 The hints A/B is the same with `--arm h9` in place of `n1`; `python3 hinteval.py <tree> results/ab_h8`
 replays the failed checks of a run with the hints on (no AI).

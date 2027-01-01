@@ -65,13 +65,23 @@ def verify(task, tree, ws):
     for a, b in task["holes"]:
         segs.append(orig[pos:a]); pos = b
     segs.append(orig[pos:])
-    if not final.startswith(segs[0]):
-        return False, "prefix changed"
+    # A hole is the `by sorry` after `... := `.  A proof that starts on the next line drops the blank after
+    # `:=`, which is not a change of the statement: the text before a hole may lose its trailing blanks.
+    def noby(s):
+        t = s.rstrip(b" \t")
+        return t if t != s else None
+    pre = segs[0]
+    if not final.startswith(pre):
+        pre = noby(segs[0])
+        if pre is None or not final.startswith(pre):
+            return False, "prefix changed"
     if not final.endswith(segs[-1]):
         return False, "suffix changed"
-    p = len(segs[0]); reps = []
+    p = len(pre); reps = []
     for s in segs[1:-1]:
         q = final.find(s, p)
+        if q < 0 and noby(s) is not None:
+            s = noby(s); q = final.find(s, p)
         if q < 0:
             return False, "middle segment changed"
         reps.append(final[p:q]); p = q + len(s)
@@ -272,7 +282,7 @@ def run_task(task, args, arm, armdir, hook):
             cms = check_ms(task, args.tree, open(f"{outdir}/final.lean", "rb").read())
     except Exception:
         pass
-    res = dict(id=tid, arm=args.arm, agent=agent.name, model=args.model_used, effort=args.effort_used, ok=ok, prep=prep, check_ms=cms, why=why if not ok else "", proof=why if ok else "",
+    res = dict(id=tid, arm=args.arm, t0_abs=t0, ws=ws, agent=agent.name, model=args.model_used, effort=args.effort_used, ok=ok, prep=prep, check_ms=cms, why=why if not ok else "", proof=why if ok else "",
                wall=wall, imputed_calls=pr.get("imputed", 0), n429=n429, ncalls=ncalls, killed=killed, timed_out=timed_out, infra=(turns == 0 and not timed_out), ncmd=ncmd, nitems=nmsg, ref_lines=task["ref_lines"], **usage)
     json.dump(res, open(resf, "w"), indent=1)
     if not args.keep_ws:
